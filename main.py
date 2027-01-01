@@ -1682,6 +1682,14 @@ ATTR_SOURCES = {
     'strength and dexterity': ('str', 'dex'),
     'dexterity and intelligence': ('dex', 'int'),
 }
+# The game copies weapon damage from 1,000 up with a thousands separator, e.g. '414-1,043'.
+_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)'
+
+
+def _to_float(text):
+    return float(text.replace(',', ''))
+
+
 _RES_RE = re.compile(r'^\+?(\d+(?:\.\d+)?)% to (.+)$')
 _ATTR_RE = re.compile(r'^\+?(\d+(?:\.\d+)?) to (.+)$')
 
@@ -1781,8 +1789,9 @@ def pseudo_mods(mods, allow_single=False):
 def _damage_average(text):
     text = re.sub(r'\([^)]*\)', '', text)
     total, found = 0.0, False
-    for a, b in re.findall(r'(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)', text):
-        total += (float(a) + float(b)) / 2
+    number = '(' + _NUMBER + r'(?:\.\d+)?)'
+    for a, b in re.findall(number + r'\s*-\s*' + number, text):
+        total += (_to_float(a) + _to_float(b)) / 2
         found = True
     return total if found else None
 
@@ -1802,9 +1811,9 @@ def parse_properties(raw):
             continue
         for key, name in (('ar', 'Armour'), ('ev', 'Evasion Rating'), ('es', 'Energy Shield'),
                           ('ward', 'Runic Ward'), ('spirit', 'Spirit')):
-            m = re.match(r'^' + name + r'(?: \([^)]*\))?:\s*(\d+)', line)
+            m = re.match(r'^' + name + r'(?: \([^)]*\))?:\s*(' + _NUMBER + ')', line)
             if m:
-                props[key] = int(m.group(1))
+                props[key] = int(_to_float(m.group(1)))
         m = re.match(r'^Attacks per Second(?: \([^)]*\))?:\s*(\d+(?:\.\d+)?)', line)
         if m:
             props['aps'] = float(m.group(1))

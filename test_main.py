@@ -568,6 +568,23 @@ class FeedbackTests(_NoLiveItems):
         self.assertEqual(clean['sockets'], 1)
         self.assertEqual(clean['potential_sockets'], 1)
 
+    def test_damage_with_thousands_separator(self):
+        for text, average in (('414-1,043 (augmented)', 728.5), ('1,020-1,500', 1260),
+                              ('999-1000', 999.5), ('10-20, 5-30', 32.5),
+                              ('10-1,020 (fire), 1,005-1,030 (cold)', 1532.5)):
+            with self.subTest(text=text):
+                self.assertEqual(main._damage_average(text), average)
+        item = self.parse(BOW.replace('50-100', '414-1,043 (augmented)'))
+        # 728.5 x 1.2 = 874.2
+        self.assertEqual(self.extras(item)['equipment.pdps']['current'], 874.2)
+
+    def test_defences_from_one_thousand(self):
+        for key, name in (('ar', 'Armour'), ('ev', 'Evasion Rating'), ('es', 'Energy Shield'),
+                          ('ward', 'Runic Ward'), ('spirit', 'Spirit')):
+            for value in ('3075', '3,075'):
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(main.parse_properties(f'{name}: {value} (augmented)')[key], 3075)
+
     def test_weapon_dps(self):
         item = self.parse(BOW)
         ex = self.extras(item)

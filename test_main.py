@@ -1091,6 +1091,21 @@ class V13Tests(_NoLiveItems):
         self.assertEqual([(r['amount'], r.get('count', 1)) for r in rows], [('1', 2), ('1', 1), ('2', 1)])
         self.assertFalse(any('_seller' in r for r in rows))
 
+    def test_reply_names_the_search_it_came_from(self):
+        league = 'Some League'
+        item = dict(name='Gold Ring', base='Gold Ring', rarity='Normal', mods=[])
+        hit = {'result': ['1'], 'id': 'first', 'total': 1}
+        fetched = {'result': [{'listing': {'price': {'amount': 1, 'currency': 'exalted'}}, 'item': {}}]}
+        none = {'result': [], 'id': 'second', 'total': 0}
+        for auto in (True, False):
+            with self.subTest(auto=auto), patch('main.leagues', return_value=[league]):
+                with patch('main.request', side_effect=[hit, fetched]):
+                    self.assertEqual(main.price(item, league, [], auto)['search'], {'league': league, 'id': 'first'})
+                with patch('main.request', return_value=none):
+                    reply = main.price(item, league, [], auto)
+                self.assertIn('error', reply)
+                self.assertEqual(reply['search'], {'league': league, 'id': 'second'})
+
 WAYSTONE = '''Item Class: Waystones
 Rarity: Rare
 Twisted Vector

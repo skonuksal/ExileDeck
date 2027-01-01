@@ -40,7 +40,8 @@ Hover an item in Path of Exile 2 and press your **`F9`** grip button:
 - **A on a Listing**: Inspect that listed item's full mods & tiers.
 - **A on a Modifier**: Toggle the modifier ON/OFF.
 - **`−` / `+`**: Adjust a modifier's minimum roll.
-- **Top Chips**: Quick-toggle `Auto`, `All Mods`, `Clear`, `Min %`, `Any Class / Exact Base`, `iLvl`, `Corrupted`, `Online / All`, then hit **Search**.
+- **Top Chips**: Quick-toggle `Auto`, `All Mods`, `Clear`, `Min %`, `Any Class / Exact Base`, `iLvl`, `Corrupted`, `Instant / All Sellers`, then hit **Search**.
+- **Instant buyout only**: price checks ignore in-person listings, which are often price fixers. To include them (and offline sellers when nothing else is found), turn off **… → Decky → ExileDeck → Edit price check settings → Instant buyout only**.
 - **Pseudo & Item Properties**: resistance and attribute mods are combined into pseudo totals (e.g. *total Elemental Resistance*, *total Attributes*); the `Pseudo totals / Individual mods` chip switches back to the single mods. Armour, Evasion, Energy Shield and weapon DPS / pDPS / eDPS are offered as filters. `Quality: 20% potential` prices defences and physical DPS as if the item were 20% quality, and `Sockets: N potential` searches for the sockets the item can still get. Each row can be toggled and its minimum adjusted like a modifier.
 - **B**: Close overlay and return straight to the game.
 - **Uniques**: with advanced item info (hold the advanced-description key while copying), unique mods that can roll are shown with their range, e.g. `56% increased Energy Shield (50–70)`, and fixed rolls are hidden. The default minimum is the Min % of the roll's position inside its range, and **Auto** includes the notable variable rolls. Without advanced info the unique is searched by name as before.

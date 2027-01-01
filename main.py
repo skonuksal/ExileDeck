@@ -2206,9 +2206,9 @@ def _quote_result(ident, value, rates, source):
     return dict(source=source,quotes=[quote_line(k,value*r) for k,r in rates.items() if k!=ident],rows=[f"{value*r:,.5g} {k}" for k,r in rates.items() if k!=ident])
 
 
-def trade_name_quote(name, league):
-    '''Fallback: lowest online trade listings for an item searched by its base type name.'''
-    q = _sanitize_query_type(dict(status={'option':'available'}, type=_norm_name(name), stats=[dict(type='and', filters=[])]))
+def trade_name_quote(name, league, status='securable'):
+    '''Fallback: lowest trade listings for an item searched by its base type name.'''
+    q = _sanitize_query_type(dict(status={'option': status}, type=_norm_name(name), stats=[dict(type='and', filters=[])]))
     if not q.get('type'):
         return None
     search_url = TRADE + 'search/poe2/' + quote(league, safe='')
@@ -2235,7 +2235,7 @@ def trade_name_quote(name, league):
                 total=match_total(result), sample=sum(map(len, groups.values())))
 
 
-def currency(name, league, socketable=False):
+def currency(name, league, socketable=False, status='securable'):
     categories = ('Currency',) + (SOCKETABLE_CATEGORIES if socketable else ())
     saw_rates = False
     for category in categories:
@@ -2251,7 +2251,7 @@ def currency(name, league, socketable=False):
             return _quote_result(*found, "poe.ninja · per unit")
     if socketable:
         try:
-            fallback = trade_name_quote(name, league)
+            fallback = trade_name_quote(name, league, status)
         except (ValueError, KeyError, TypeError):
             fallback = None
         if fallback:
@@ -2298,7 +2298,10 @@ def parse_options(selected):
         percent = selected.get('percent', 80)
         if not isinstance(percent, (int, float)) or percent < 0 or percent > 100:
             percent = 80
-        status = 'any' if selected.get('status') == 'any' else 'available'
+        # Trade site names: securable = Instant Buyout, available = Instant Buyout and In Person.
+        status = selected.get('status')
+        if status not in ('securable', 'available', 'any'):
+            status = 'available' if selected.get('instant_only') is False else 'securable'
         corrupted = selected.get('corrupted', 'any')
         if corrupted not in ('any', 'true', 'false'):
             corrupted = 'any'
@@ -2325,7 +2328,7 @@ def parse_options(selected):
         match_base=None,
         use_ilvl=False,
         corrupted='any',
-        status='available',
+        status='securable',
         props=None,
         pseudo=True,
         potential_quality=True,
@@ -2382,6 +2385,7 @@ def plans(item, selected, auto):
     opts = parse_options(selected)
     is_rare_or_magic = item['rarity'] in ('Rare', 'Magic')
     if auto:
+        status = opts['status']
         if is_rare_or_magic:
             ranked = sorted(item['mods'], key=mod_rank)
             mods = ranked[:2]
@@ -2393,17 +2397,19 @@ def plans(item, selected, auto):
             mods = []
         candidates = []
         if is_rare_or_magic and mods:
-            candidates.append((mods, 80, 'available'))
+            candidates.append((mods, 80, status))
             if len(mods) > 1:
-                candidates.append(([min(mods, key=mod_rank)], 60, 'available'))
+                candidates.append(([min(mods, key=mod_rank)], 60, status))
             else:
-                candidates.append(([], 0, 'available'))
+                candidates.append(([], 0, status))
         else:
-            candidates.append((mods, 80, 'available'))
-            candidates.append((mods, 80, 'any'))
+            candidates.append((mods, 80, status))
+            if status != 'securable':
+                candidates.append((mods, 80, 'any'))
             if item['rarity'] == 'Unique' and mods:
-                candidates.append(([], 0, 'available'))
-                candidates.append(([], 0, 'any'))
+                candidates.append(([], 0, status))
+                if status != 'securable':
+                    candidates.append(([], 0, 'any'))
     else:
         mods = [m for m in item['mods'] if m['id'] in opts['mod_ids']]
         candidates = [(mods, opts['percent'], opts['status'])]
@@ -2763,7 +2769,7 @@ def price(item, league, selected, auto=False):
                         bounds={}, details=[f'{len(candidates)} uniques use this base'])
         item['identified_as'] = item['name']
     if item['rarity'] == 'Currency':
-        result = currency(item['name'], league, bool(item.get('socketable')))
+        result = currency(item['name'], league, bool(item.get('socketable')), parse_options(selected)['status'])
         add_stack_value(result, item)
         return result
     for attempt, (status, bounds, match, step_opts) in enumerate(plans(item, selected, auto), 1):

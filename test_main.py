@@ -171,7 +171,7 @@ class AutoTests(_NoLiveItems):
             self.assertTrue(call.args[0].endswith('/Standard'))
             self.assertEqual(q['type'],'Gold Ring')
             self.assertEqual(q['filters']['type_filters']['filters']['rarity']['option'],'rare')
-            self.assertEqual(q['status']['option'],'available')
+            self.assertEqual(q['status']['option'],'securable')
 
     @patch('main.request')
     def test_no_matches(self,req,_):
@@ -185,7 +185,7 @@ class AutoTests(_NoLiveItems):
     @patch('main.request')
     def test_unique_stays_unique(self,req,_,__):
         req.side_effect=[self.empty,self.hit,self.offer]
-        r=main.run('auto','Rarity: Unique\nAstramentis\nStellar Amulet','Standard',[])
+        r=main.run('auto','Rarity: Unique\nAstramentis\nStellar Amulet','Standard',dict(mods=[],instant_only=False))
         self.assertIn('Offline possible',r['match'])
         self.assertEqual(req.call_args_list[1].args[1]['query']['name'],'Astramentis')
         self.assertEqual(req.call_args_list[1].args[1]['query']['status']['option'],'any')
@@ -266,7 +266,7 @@ class GemTests(_NoLiveItems):
     @patch('main.request')
     def test_same_gem_across_fallback(self,req,_):
         req.return_value={'total':0,'result':[]}
-        data=main.run('auto','Rarity: Gem\nSpark\n--------\nLevel: 18\nQuality: 0\nSockets: 4','Standard',[])
+        data=main.run('auto','Rarity: Gem\nSpark\n--------\nLevel: 18\nQuality: 0\nSockets: 4','Standard',dict(mods=[],instant_only=False))
         self.assertEqual((data['total'],data['sample']),('0',0))
         q1,q2=[call.args[1]['query'] for call in req.call_args_list]
         self.assertEqual((q1['status']['option'],q2['status']['option']),('available','any'))
@@ -1140,6 +1140,47 @@ class WaystoneTests(unittest.TestCase):
         self.assertEqual(sorted(loc['boxes']), [2, 3])
         self.assertIsNotNone(loc['tooltip'])
         self.assertEqual(main.locate_mods(mods, [])['boxes'], {})
+
+
+class InstantBuyoutTests(_NoLiveItems):
+    RARE = dict(name='Grim Knot', base='Gold Ring', rarity='Rare',
+                mods=[dict(label='+90 to maximum Life', id='life', roll=90, min=72)])
+    UNIQUE = dict(name='Astramentis', base='Stellar Amulet', rarity='Unique', mods=[])
+    BOTH = dict(mods=[], instant_only=False)
+
+    def statuses(self, item, selected, auto=True):
+        return [s[0] for s in main.plans(item, selected, auto)]
+
+    def test_auto_only_searches_instant_buyout_by_default(self):
+        self.assertEqual(self.statuses(self.RARE, []), ['securable', 'securable'])
+        # No silent fallback to in-person or offline sellers.
+        self.assertEqual(self.statuses(self.UNIQUE, []), ['securable'])
+
+    def test_setting_off_restores_in_person_and_offline_fallback(self):
+        self.assertEqual(self.statuses(self.RARE, self.BOTH), ['available', 'available'])
+        self.assertEqual(self.statuses(self.UNIQUE, self.BOTH), ['available', 'any'])
+
+    def test_manual_status(self):
+        for sent, used in (('securable', 'securable'), ('available', 'available'), ('any', 'any'), ('bogus', 'securable')):
+            self.assertEqual(self.statuses(self.RARE, dict(mods=['life'], status=sent), False), [used])
+        self.assertEqual(self.statuses(self.RARE, ['life'], False), ['securable'])
+
+    @patch('main.leagues', return_value=['Standard'])
+    @patch('main._ninja_overview', side_effect=ValueError('down'))
+    @patch('main.request', return_value={'result': []})
+    def test_rune_trade_fallback_follows_setting(self, req, *_):
+        item = dict(name='Iron Rune', base='Iron Rune', rarity='Currency', mods=[], socketable=True)
+        for selected, used in (([], 'securable'), (self.BOTH, 'available')):
+            with self.assertRaises(ValueError):
+                main.price(item, 'Standard', selected, auto=True)
+            self.assertEqual(req.call_args.args[1]['query']['status'], {'option': used})
+
+    def test_side_panel_saves_setting(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('label="Instant buyout only"', src)
+        self.assertIn('localStorage.setItem(instantOnlyKey,String(v))', src)
+        self.assertEqual(src.count('query("auto"'), src.count('instant_only:instantOnly()'))
 
 
 class ImplicitHeaderTests(unittest.TestCase):

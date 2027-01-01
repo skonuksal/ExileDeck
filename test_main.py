@@ -802,6 +802,58 @@ class SocketablePriceTests(_NoLiveItems):
         self.assertEqual(res['source'], 'poe.ninja · per unit')
 
 
+class NinjaCategoryTests(_NoLiveItems):
+    ITEMS = [
+        ('Omen of Whittling', 'Ritual'),
+        ("Uhtred's Saga", 'Ritual'),
+        ('Greater Essence of the Body', 'Essences'),
+        ("Refined Xoph's Catalyst", 'Breach'),
+        ('Breach Splinter', 'Breach'),
+        ('Simulacrum Splinter', 'Fragments'),
+        ('Ancient Crisis Fragment', 'Fragments'),
+        ('Diluted Liquid Ire', 'Delirium'),
+        ('Liquid Verisium', 'Verisium'),
+        ('Runic Alloy', 'Verisium'),
+        ('Preserved Rib', 'Abyss'),
+        ('Blazing Flux', 'Expedition'),
+    ]
+
+    def price(self, name, listed_in):
+        calls = []
+        def fake(url, body=None, ttl=300):
+            calls.append(url)
+            if listed_in and url.endswith('type=' + listed_in):
+                return _overview(items=[('wanted', name)], lines=[{'id': 'wanted', 'primaryValue': 0.5}])
+            return _overview(items=[])
+        raw = f'Item Class: Stackable Currency\nRarity: Currency\n{name}\n--------\nStack Size: 1/10\n'
+        with patch('main.request', side_effect=fake), patch('main.leagues', return_value=['Standard']):
+            try:
+                return main.price(main.parse(raw), 'Standard', []), calls
+            except ValueError as err:
+                return err, calls
+
+    def test_item_is_priced_with_one_request_to_its_category(self):
+        for name, category in self.ITEMS:
+            with self.subTest(name=name):
+                res, calls = self.price(name, category)
+                self.assertNotIsInstance(res, ValueError)
+                self.assertEqual(res['source'], 'poe.ninja · per unit')
+                self.assertEqual({q['name']: q['amount'] for q in res['quotes']}['Exalted'], '200')
+                self.assertEqual(len(calls), 1)
+
+    def test_unlisted_item_stops_after_two_ninja_requests(self):
+        res, calls = self.price('Omen of Nothing', None)
+        self.assertIsInstance(res, ValueError)
+        self.assertEqual([u.rsplit('type=')[-1] for u in calls], ['Ritual', 'Currency'])
+        self.assertTrue(all(u.startswith(main.NINJA) for u in calls))
+
+    def test_regular_currency_only_queries_currency(self):
+        for name in ('Vaal Catalysing Infuser', 'Transmutation Shard', 'Cryptic Key', 'Unknown Orb'):
+            with self.subTest(name=name):
+                _, calls = self.price(name, None)
+                self.assertEqual([u.rsplit('type=')[-1] for u in calls], ['Currency'])
+
+
 class UiDismissTests(unittest.TestCase):
     def plugin(self):
         return main.Plugin()

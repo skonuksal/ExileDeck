@@ -2178,6 +2178,23 @@ def parse(raw):
 
 # poe.ninja PoE2 exchange categories that list socketables (verified against the live API).
 SOCKETABLE_CATEGORIES = ('Runes', 'SoulCores', 'Idols')
+# Other stackables are matched by name, so a lookup only requests the one category that can list them.
+NINJA_NAME_CATEGORIES = tuple((category, re.compile(pattern)) for category, pattern in (
+    ('Ritual', r"^Omen of |'s Saga$"),
+    ('Essences', r'\bEssence\b'),
+    ('Breach', r'\bCatalyst$|^Breach Splinter$|^Breachstone$'),
+    ('Verisium', r"\bVerisium$| Alloy$| Starlit Ore$|'s Crest of "),
+    ('Delirium', r'\bLiquid '),
+    ('Abyss', r" (?:Collarbone|Jawbone|Rib|Cranium)$|^(?:Amanamu|Kurgal|Tecrod|Ulaman)'s Gaze$"),
+    ('Expedition', r'\bFlux\b|^Expedition Logbook$'),
+    ('Fragments', r"\bReliquary Key\b| Crisis Fragment$| Fate$| Signet$|^Simulacrum|Triskelion|^Origin "
+                  r"|^(?:An Audience with the King|Breachlord Sac|Call of the Shadows|Head of the King"
+                  r"|Kulemak's Invitation|Raven's Reflection)$"),
+))
+
+
+def ninja_category(name):
+    return next((category for category, pattern in NINJA_NAME_CATEGORIES if pattern.search(name)), None)
 
 
 def _ninja_overview(league, category):
@@ -2237,6 +2254,9 @@ def trade_name_quote(name, league):
 
 def currency(name, league, socketable=False):
     categories = ('Currency',) + (SOCKETABLE_CATEGORIES if socketable else ())
+    special = None if socketable else ninja_category(name)
+    if special:
+        categories = (special,) + categories
     saw_rates = False
     for category in categories:
         try:

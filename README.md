@@ -48,7 +48,7 @@ Hover an item in Path of Exile 2 and press your **`F9`** grip button:
 - **Block, Critical Hit Chance, Attacks per Second, Spirit, Runic Ward** are offered as property filters, in the same rows as Armour and DPS (off by default).
 - **Likely price fixed**: a warning appears when most of the lowest listings are priced in unusual currencies. Listings from the same seller at the same price are merged into one row with a `×N` count.
 
-*(Currency items show instant per-unit `poe.ninja` quotes. For a stack, the quote card also shows the value of the stack you hold (`Stack Size: x/y`) and of a full stack. Hotkey can be changed in ExileDeck settings.)*
+*(Currency items, including omens, essences, catalysts and splinters, show instant per-unit `poe.ninja` quotes. For a stack, the quote card also shows the value of the stack you hold (`Stack Size: x/y`) and of a full stack. Hotkey can be changed in ExileDeck settings.)*
 
 ### Expedition Runeshape or Waystone danger check (`F10`)
 **`F10`** depends on what is on screen:

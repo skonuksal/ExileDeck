@@ -1511,6 +1511,26 @@ class Shield400AndWaystoneDispatchTests(unittest.TestCase):
                 self.assertIn('ExileDeck v', content)
                 self.assertIn('Invalid query', content)
 
+    def test_copy_last_error_sends_report_to_clipboard_tool(self):
+        report = {'error': 'Search · HTTP 400. Invalid query.', 'log_path': '/tmp/last_error_report.txt'}
+        with patch.object(main, 'last_error_report', report), \
+             patch('shutil.which', side_effect=lambda name: '/usr/bin/xsel' if name == 'xsel' else None), \
+             patch('main.subprocess.run') as run:
+            res = asyncio.run(main.Plugin().copy_last_error())
+        self.assertTrue(res['ok'])
+        self.assertTrue(res['copied'])
+        self.assertIn('Invalid query', res['text'])
+        self.assertEqual(run.call_args.args[0][0], 'xsel')
+        self.assertEqual(run.call_args.kwargs['input'], res['text'].encode('utf-8'))
+
+    def test_copy_last_error_returns_report_without_clipboard_tool(self):
+        with patch.object(main, 'last_error_report', {'error': 'Invalid query'}), \
+             patch('shutil.which', return_value=None):
+            res = asyncio.run(main.Plugin().copy_last_error())
+        self.assertTrue(res['ok'])
+        self.assertFalse(res['copied'])
+        self.assertIn('Invalid query', res['text'])
+
     def test_waystone_marks_uses_geometry_boxes_directly_without_ocr(self):
         import asyncio, types, sys
         drawn = []

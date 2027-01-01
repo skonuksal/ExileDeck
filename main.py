@@ -1431,7 +1431,9 @@ META_LINE = re.compile(
     r'Elemental Damage|Chaos Damage|Critical Hit Chance|Attacks per Second|Weapon Range|'
     r'Reload Time|Charm Slots|Radius|Waystone Tier|Monster Pack Size|Item Rarity|'
     r'Corrupted|Unidentified|Mirrored|Split|Note|Grants Skill|Place into|Right click|'
-    r'Can only be equipped|Limited to|Stack Size|Uses|Lasts|Recovers)\b'
+    r'Can only be equipped|Limited to|Stack Size|Uses|Lasts|Recovers|'
+    # Only with a colon: modifiers can start with the same words.
+    r'(?:Fire|Cold|Lightning) Damage(?=(?: \([^)]*\))?:))\b'
 )
 
 
@@ -1789,6 +1791,7 @@ def _damage_average(text):
 
 def parse_properties(raw):
     props = {}
+    single_ele = {}
     for line in raw.replace('\r', '').splitlines():
         line = line.strip()
         m = re.match(r'^Quality(?: \([^)]*\))?:\s*\+?(\d+)%', line)
@@ -1821,6 +1824,14 @@ def parse_properties(raw):
                 avg = _damage_average(m.group(1))
                 if avg:
                     props[key] = avg
+        # A weapon with only one element shows e.g. 'Lightning Damage: 10-273 (lightning)' instead of 'Elemental Damage'.
+        m = re.match(r'^(Fire|Cold|Lightning) Damage(?: \([^)]*\))?:\s*(.+)$', line)
+        if m:
+            avg = _damage_average(m.group(2))
+            if avg:
+                single_ele[m.group(1)] = avg
+    if single_ele and 'ele' not in props:
+        props['ele'] = sum(single_ele.values())
     return props
 
 

@@ -581,6 +581,36 @@ class FeedbackTests(_NoLiveItems):
         self.assertEqual(item['sockets'], 0)
         self.assertEqual(item['potential_sockets'], 2)
 
+    def test_single_element_weapon_dps(self):
+        for element in ('Fire', 'Cold', 'Lightning'):
+            with self.subTest(element=element):
+                line = f'{element} Damage: 10-270 ({element.lower()})'
+                item = self.parse(BOW.replace('Elemental Damage: 10-20, 5-30', line))
+                ex = self.extras(item)
+                # 140 x 1.2 = 168
+                self.assertEqual(ex['equipment.edps']['current'], 168)
+                self.assertEqual(ex['equipment.dps']['current'], 258)
+                # only the physical part scales with quality
+                self.assertEqual(ex['equipment.edps']['potential'], 168)
+                self.assertEqual(ex['equipment.dps']['potential'], 276)
+                self.assertNotIn(line, item.get('unmatched', []))
+
+    def test_elemental_damage_is_counted_once(self):
+        singles = 'Fire Damage: 10-20 (fire)\nCold Damage: 5-30 (cold)'
+        combined = 'Elemental Damage: 10-20 (fire), 5-30 (cold)'
+        for lines in (singles, combined, combined + '\n' + singles, singles + '\n' + combined):
+            with self.subTest(lines=lines):
+                self.assertEqual(main.parse_properties(lines)['ele'], 32.5)
+
+    def test_element_damage_mods_are_not_properties(self):
+        mods = ('Adds 10 to 273 Lightning Damage', '40% increased Fire Damage',
+                '109% increased Elemental Damage with Attacks',
+                'Lightning Damage from Hits Contributes 20% to Chill')
+        item = self.parse(BOW + '--------\n' + '\n'.join(mods) + '\n')
+        self.assertEqual(self.extras(item)['equipment.edps']['current'], 39)
+        for mod in mods:
+            self.assertIn(mod, item['unmatched'])
+
     def test_auto_query_uses_pseudos_and_equipment_filters(self):
         raw = GLOVES.replace("--------\nCorrupted\n", "")
         res, q = self.search(raw, [], True)

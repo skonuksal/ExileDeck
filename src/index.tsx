@@ -20,10 +20,15 @@ import {
 import {useEffect, useState} from "react";
 import {isRangeMod,rangeQueryMin,rangeScaleForMin,nudgeScale,rangeText,scaledRange} from "./ranges";
 import {FaCoins} from "react-icons/fa";
+import {FracturedToggle} from "./fractured/FracturedToggle";
+import {TradeLinkButton,closeTradeLink} from "./trade/TradeLink";
+import type {TradeSearch} from "./trade/link";
 
-type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
-type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean};
-type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
+type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,fractured_id?:string,fractured_share?:number,tier?:number,tiers?:number[],parts?:string,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string,tier_min?:number,tier_range?:[number,number]};
+/** Minimum setting: a percentage of the roll, or the lower end of the mod's tier (at least 80% of the roll). */
+type Percent=number|"tier";
+type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean,exact?:boolean,tier_min?:number,exceptional?:boolean};
+type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,ilvl_min?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
 type ExtraOpts={pseudo:boolean,potential_quality:boolean,potential_sockets:boolean};
 type Coin={code:string,name:string,icon?:string,icon_path?:string};
 type Quote=Coin & {amount:string,low?:string,high?:string,count?:number};
@@ -34,6 +39,7 @@ type Listing=Coin & {
   base?:string,
   ilvl?:number,
   corrupted?:boolean,
+  sockets?:number,
   props?:string[],
   implicits?:string[],
   runes?:string[],
@@ -41,18 +47,26 @@ type Listing=Coin & {
   explicits?:string[],
   count?:number,
 };
-type SearchFilters={match_base:boolean,use_ilvl:boolean,corrupted:"any"|"true"|"false",status:"available"|"any",percent:number,pseudo?:boolean,potential_quality?:boolean,potential_sockets?:boolean};
+/** Trade site names: securable = Instant Buyout, available = Instant Buyout and In Person. */
+type SellerStatus="securable"|"available"|"any";
+type SearchFilters={match_base:boolean,use_ilvl:boolean,corrupted:"any"|"true"|"false",status:SellerStatus,percent:Percent,pseudo?:boolean,potential_quality?:boolean,potential_sockets?:boolean,fractured?:string[]};
 type SearchPayload=SearchFilters & {mods:string[]|Record<string,number|null>,props?:Record<string,number|null>,unique?:string};
+type AutoPayload={mods:string[],tier_default:boolean,instant_only:boolean,auto_retry:boolean,unique?:string};
 type StackValue={have:number,full?:number,rows:(Coin&{have:string,full?:string})[]};
-type Reply={checkedAt?:string,choose?:string[],identified_as?:string,price_fixed?:boolean,stack?:StackValue,quotes?:Quote[],listings?:Listing[],total?:string|null,sample?:number,details?:string[],gems?:string[],match?:string,scope?:string,filters?:SearchFilters,bounds?:Record<string,number|null>,attempts?:number,automatic?:boolean,warning?:string,error?:string,leagues?:string[],item?:Gear,raw?:string,source?:string,rows?:string[]};
+type Reply={search?:TradeSearch|null,checkedAt?:string,choose?:string[],identified_as?:string,price_fixed?:boolean,stack?:StackValue,quotes?:Quote[],listings?:Listing[],total?:string|null,sample?:number,details?:string[],gems?:string[],match?:string,scope?:string,filters?:SearchFilters,bounds?:Record<string,number|null>,attempts?:number,automatic?:boolean,warning?:string,error?:string,leagues?:string[],item?:Gear,raw?:string,source?:string,rows?:string[]};
 
-const query=callable<[string,string,string,string[]|SearchPayload],Reply>("query");
+const query=callable<[string,string,string,string[]|SearchPayload|AutoPayload],Reply>("query");
 const setHotkeyBackend=callable<[string],string>("set_hotkey");
 const setRuneHotkeyBackend=callable<[string],string>("set_rune_hotkey");
+const setChatHotkeysBackend=callable<[Record<string,string>],Record<string,string>>("set_chat_hotkeys");
 const key="ExileDeck.league";
 const modeKey="ExileDeck.runeshape";
 const hotkeyKey="ExileDeck.hotkey";
 const runeHotkeyKey="ExileDeck.runeHotkey";
+const chatHotkeysKey="ExileDeck.chatHotkeys";
+const tierDefaultKey="ExileDeck.tierDefault";
+const instantOnlyKey="ExileDeck.instantOnly";
+const autoRetryKey="ExileDeck.autoRetry";
 type History={enabled:boolean,last:string,history:{name:string,stack:number,price:string,coin?:Coin,best:boolean}[]};
 const setUiBusy=callable<[boolean,number|undefined],boolean>("set_ui_busy");
 const uiIsCurrent=callable<[number|undefined],boolean>("ui_is_current");
@@ -113,11 +127,36 @@ const RUNE_HOTKEY_OPTIONS=[
   {label:"F8",data:"F8"},
 ];
 
+// Same commands as CHAT_COMMANDS in main.py. All off by default.
+const CHAT_COMMANDS:[string,string][]=[
+  ["/hideout","Travel to your hideout"],
+  ["/exit","Exit to character selection"],
+  ["/leave","Leave the party"],
+  ["/guild","Travel to your guild hideout"],
+  ["/remaining","Show the monsters remaining"],
+  ["/reset_xp","Reset the experience per hour counter"],
+];
+
+const CHAT_HOTKEY_OPTIONS=[{label:"Off",data:""},...["F5","F6","F7","F8","F9","F10","F11"].map(k=>({label:k,data:k}))];
+
 let activeFrame=0;
 let activeModal:{Close:()=>void}|null=null;
 
 function getStored(newKey:string,oldKey:string){
   return localStorage.getItem(newKey) ?? localStorage.getItem(oldKey) ?? "";
+}
+
+/** Saved setting: price checks start at the tier minimum (on by default) or at 80%. */
+function tierDefault(){return localStorage.getItem(tierDefaultKey)!=="false"}
+
+/** Saved setting: only price against instant-buyout listings (on by default). */
+function instantOnly(){return localStorage.getItem(instantOnlyKey)!=="false"}
+
+/** Saved setting: Auto searches again with fewer filters when nothing is found (on by default). */
+function autoRetry(){return localStorage.getItem(autoRetryKey)!=="false"}
+
+function sellerStatus(includeOffline:boolean):SellerStatus{
+  return includeOffline?"any":instantOnly()?"securable":"available";
 }
 
 function getHotkey(){
@@ -131,6 +170,21 @@ function getRuneHotkey(){
   // Never share a key with the price check: fall back to F10, or F11 if the price check uses F10.
   if(key===getHotkey())return getHotkey()==="F10"?"F11":"F10";
   return key;
+}
+
+function getChatHotkeys():Record<string,string>{
+  const used=[getHotkey(),getRuneHotkey()];
+  const keys:Record<string,string>={};
+  try{
+    const saved=JSON.parse(localStorage.getItem(chatHotkeysKey)||"{}");
+    for(const [command] of CHAT_COMMANDS){
+      const k=saved?.[command];
+      if(!k||used.includes(k)||!CHAT_HOTKEY_OPTIONS.some(o=>o.data===k))continue;
+      keys[command]=k;
+      used.push(k);
+    }
+  }catch{}
+  return keys;
 }
 
 function calcMin(roll:number|null,percent:number){
@@ -153,10 +207,39 @@ function uniqueMin(m:Mod,percent:number):number|null{
   return Math.floor(v+1e-9);
 }
 
-function defaultModMin(m:Mod,percent:number):number|null{
+/** Percentage for everything without a tier, such as item properties. */
+function plainPercent(percent:Percent){return percent==="tier"?80:percent}
+
+function hasTierMin(item?:Gear){return !!item?.mods.some(m=>m.tier_min!==undefined)}
+
+function percentLabel(percent:Percent,any:string){
+  return percent==="tier"?"Tier min":percent>0?percent+"%":any;
+}
+
+/** Setting to show after a search; a base-only search (0%) goes back to the item's default. */
+function searchedPercent(f:SearchFilters|undefined,item?:Gear):Percent{
+  if(f && (f.percent==="tier" || f.percent>0))return f.percent;
+  return tierDefault() && hasTierMin(item)?"tier":80;
+}
+
+function defaultModMin(m:Mod,setting:Percent):number|null{
+  if(setting==="tier" && m.tier_min!==undefined)return m.tier_min;
+  const percent=plainPercent(setting);
   if(isRangeMod(m))return rangeQueryMin(m.lo!,m.hi!,percent);
   if(isUniqueRoll(m))return uniqueMin(m,percent);
   return calcMin(m.roll,percent);
+}
+
+/** Scale (%) behind the default "X to Y" minimum. */
+function defaultRangeScale(m:Mod,setting:Percent):number|null{
+  const percent=plainPercent(setting);
+  if(setting==="tier" && m.tier_min!==undefined)return rangeScaleForMin(m.lo!,m.hi!,m.tier_min,percent);
+  return percent>0?percent:null;
+}
+
+/** "X to Y" shown for a minimum: the tier's own lower ends, otherwise the scaled roll. */
+function shownRange(m:Mod,scale:number,min:number|null|undefined):[number,number]{
+  return m.tier_range && min===m.tier_min ? m.tier_range : scaledRange(m.lo!,m.hi!,scale);
 }
 
 function stepSize(roll:number){
@@ -184,7 +267,7 @@ function extraLabel(e:Extra,o:ExtraOpts){
   }
   const name=e.label.split(":")[0];
   const at20=o.potential_quality && e.scales && roll!==e.current;
-  return `${name}: ${roll}${at20?` (at 20% quality, now ${e.current})`:""}`;
+  return e.exact?e.label:`${name}: ${roll}${at20?` (at 20% quality, now ${e.current})`:""}`;
 }
 
 function hasPseudo(item:Gear){return !!item.extras?.some(e=>e.kind==="pseudo")}
@@ -192,9 +275,13 @@ function canPotentialSockets(item:Gear){return (item.potential_sockets??0)>(item
 
 function modPrefix(m:Mod){
   if(m.kind && m.kind!=="explicit")return "["+m.kind.slice(0,3).toUpperCase()+"] ";
+  if(m.tiers)return "["+m.tiers.map(t=>"T"+t).join("+")+"] ";
   if(m.tier)return "[T"+m.tier+"] ";
   return "";
 }
+
+/** A mod found on several affixes shows its sources, e.g. "251% increased Physical Damage (173 + 78)". */
+function modLabel(m:Mod){return m.parts?`${m.label} (${m.parts})`:m.label}
 
 async function loadBackendAsset(name:"core.js"|"eng.bin"){
   const pieces:Uint8Array[]=[];
@@ -315,7 +402,7 @@ async function stillCurrent(generation?:number){
 }
 
 async function autoPrice(raw:string,league:string){
-  const result=await query("auto",raw,league,[]);
+  const result=await query("auto",raw,league,{mods:[],tier_default:tierDefault(),instant_only:instantOnly(),auto_retry:autoRetry()});
   result.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
   return result;
 }
@@ -352,7 +439,7 @@ function Amount({coin,amount,size=26,showName=true}:{coin:Coin,amount:string,siz
   </span>;
 }
 
-const PERCENT_STEPS=[100,90,80,70,60,0];
+const PERCENT_STEPS:Percent[]=[100,90,80,70,60,0];
 const CORRUPTED_STEPS:("any"|"false"|"true")[]=["any","false","true"];
 
 function PriceOverlayModal({
@@ -371,7 +458,7 @@ function PriceOverlayModal({
   const [result,setResult]=useState<Reply>(initialResult);
   const [pickedUnique,setPickedUnique]=useState<string|undefined>(initialResult.identified_as);
   const [busy,setBusy]=useState(false);
-  const [percent,setPercent]=useState<number>(initialResult.filters?.percent && initialResult.filters.percent>0 ? initialResult.filters.percent : 80);
+  const [percent,setPercent]=useState<Percent>(()=>searchedPercent(initialResult.filters,item));
   const [matchBase,setMatchBase]=useState<boolean>(initialResult.filters ? initialResult.filters.match_base : !item.category);
   const [useIlvl,setUseIlvl]=useState<boolean>(Boolean(initialResult.filters?.use_ilvl));
   const [corrupted,setCorrupted]=useState<"any"|"true"|"false">(initialResult.filters?.corrupted || "any");
@@ -386,12 +473,14 @@ function PriceOverlayModal({
     }
     return init;
   });
+  // Ids of fractured mods that are searched as fractured only; the others match any roll.
+  const [fracturedOnly,setFracturedOnly]=useState<string[]>(initialResult.filters?.fractured||[]);
   const [dirty,setDirty]=useState(false);
   // Scale (%) of the shown "X to Y" minimum for two-value mods; null = Any.
   const [rangeScales,setRangeScales]=useState<Record<string,number|null>>(()=>{
     const init:Record<string,number|null>={};
     const b=initialResult.bounds||{};
-    const pct=initialResult.filters?.percent && initialResult.filters.percent>0 ? initialResult.filters.percent : 80;
+    const pct=plainPercent(searchedPercent(initialResult.filters,item));
     for(const m of item.mods){
       if(isRangeMod(m) && Object.prototype.hasOwnProperty.call(b,m.id))init[m.id]=rangeScaleForMin(m.lo!,m.hi!,b[m.id],pct);
     }
@@ -424,11 +513,13 @@ function PriceOverlayModal({
   const activeIds=[...Object.keys(selectedMods).filter(id=>!coveredSources.has(id)),...Object.keys(selectedExtras)];
   const isGear=item.rarity!=="Currency" && item.rarity!=="Gem";
 
-  function applyPercent(nextPct:number){
+  function applyPercent(nextPct:Percent){
     setPercent(nextPct);
     setRangeScales(prev=>{
       const updated:Record<string,number|null>={};
-      for(const id of Object.keys(prev))updated[id]=nextPct>0?nextPct:null;
+      for(const m of item.mods){
+        if(Object.prototype.hasOwnProperty.call(prev,m.id))updated[m.id]=defaultRangeScale(m,nextPct);
+      }
       return updated;
     });
     setSelectedExtras(prev=>{
@@ -464,10 +555,15 @@ function PriceOverlayModal({
       setRangeScales(prev=>{
         const next={...prev};
         if(Object.prototype.hasOwnProperty.call(selectedMods,m.id))delete next[m.id];
-        else next[m.id]=percent>0?percent:null;
+        else next[m.id]=defaultRangeScale(m,percent);
         return next;
       });
     }
+    setDirty(true);
+  }
+
+  function toggleFractured(m:Mod){
+    setFracturedOnly(prev=>prev.includes(m.id)?prev.filter(id=>id!==m.id):[...prev,m.id]);
     setDirty(true);
   }
 
@@ -475,7 +571,7 @@ function PriceOverlayModal({
     const roll=m.roll;
     if(roll===null)return;
     if(isRangeMod(m)){
-      const cur=Object.prototype.hasOwnProperty.call(rangeScales,m.id)?rangeScales[m.id]:(percent>0?percent:80);
+      const cur=Object.prototype.hasOwnProperty.call(rangeScales,m.id)?rangeScales[m.id]:(defaultRangeScale(m,percent)??80);
       const next=nudgeScale(cur,dir);
       setRangeScales(prev=>({...prev,[m.id]:next}));
       setSelectedMods(prev=>({...prev,[m.id]:rangeQueryMin(m.lo!,m.hi!,next)}));
@@ -497,9 +593,10 @@ function PriceOverlayModal({
     setDirty(true);
   }
 
-  function extraMin(e:Extra,o:ExtraOpts,pct:number){
-    if(e.id===SOCKET_ID)return extraRoll(e,o);
-    return calcMin(extraRoll(e,o),pct);
+  function extraMin(e:Extra,o:ExtraOpts,pct:Percent){
+    if(e.id===SOCKET_ID||e.exact)return extraRoll(e,o);
+    if(pct==="tier" && e.tier_min!==undefined)return e.tier_min;
+    return calcMin(extraRoll(e,o),plainPercent(pct));
   }
 
   function toggleExtra(e:Extra){
@@ -515,12 +612,12 @@ function PriceOverlayModal({
   function nudgeExtra(e:Extra,dir:-1|1){
     const roll=extraRoll(e,extraOpts);
     if(roll===null||e.id===SOCKET_ID)return;
-    const step=stepSize(roll);
+    const step=e.exact?1:stepSize(roll);
     setSelectedExtras(prev=>{
       const cur=prev[e.id];
       const base=cur===null||cur===undefined ? (calcMin(roll,80) ?? roll) : cur;
       let nextVal=dir>0 ? base+step : base-step;
-      nextVal=Math.max(0,Math.min(roll,Math.round(nextVal*10)/10));
+      nextVal=Math.max(e.exact?1:0,Math.min(roll,Math.round(nextVal*10)/10));
       return {...prev,[e.id]:nextVal<=0?null:nextVal};
     });
     setDirty(true);
@@ -570,6 +667,7 @@ function PriceOverlayModal({
   function selectAll(on:boolean){
     if(!on){
       setSelectedMods({});
+      setFracturedOnly([]);
       setRangeScales({});
       setSelectedExtras({});
     }else{
@@ -583,10 +681,8 @@ function PriceOverlayModal({
       const next:Record<string,number|null>={};
       const scales:Record<string,number|null>={};
       for(const m of item.mods){
-        if(isRangeMod(m)){
-          scales[m.id]=percent>0?percent:null;
-          next[m.id]=rangeQueryMin(m.lo!,m.hi!,percent);
-        }else next[m.id]=isUniqueRoll(m)?uniqueMin(m,percent):calcMin(m.roll,percent);
+        if(isRangeMod(m))scales[m.id]=defaultRangeScale(m,percent);
+        next[m.id]=defaultModMin(m,percent);
       }
       setSelectedMods(next);
       setRangeScales(scales);
@@ -612,8 +708,9 @@ function PriceOverlayModal({
         match_base:matchBase,
         use_ilvl:useIlvl,
         corrupted,
-        status:includeOffline?"any":"available",
+        status:sellerStatus(includeOffline),
         unique:pickedUnique,
+        fractured:fracturedOnly.filter(id=>Object.prototype.hasOwnProperty.call(mods,id)),
       };
       const quote=await query("price",raw,league,payload);
       quote.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
@@ -635,7 +732,7 @@ function PriceOverlayModal({
     setBusy(true);
     try{
       const quote=pickedUnique
-        ? await query("auto",raw,league,{mods:[],unique:pickedUnique} as unknown as string[])
+        ? await query("auto",raw,league,{mods:[],tier_default:tierDefault(),instant_only:instantOnly(),auto_retry:autoRetry(),unique:pickedUnique})
         : await autoPrice(raw,league);
       if(raw===latest && (quote.quotes?.length || quote.sample!==undefined)){
         lastQuote={raw,league,result:quote};
@@ -648,7 +745,7 @@ function PriceOverlayModal({
         if(Object.prototype.hasOwnProperty.call(b,m.id))next[m.id]=b[m.id];
       }
       setSelectedMods(next);
-      const autoPct=quote.filters?.percent && quote.filters.percent>0 ? quote.filters.percent : 80;
+      const autoPct=plainPercent(searchedPercent(quote.filters,item));
       const scales:Record<string,number|null>={};
       for(const m of item.mods){
         if(isRangeMod(m) && Object.prototype.hasOwnProperty.call(next,m.id))scales[m.id]=rangeScaleForMin(m.lo!,m.hi!,next[m.id],autoPct);
@@ -661,11 +758,12 @@ function PriceOverlayModal({
       setSelectedExtras(nx);
       const f=quote.filters;
       setExtraOpts({pseudo:f?.pseudo!==false,potential_quality:f?.potential_quality!==false,potential_sockets:Boolean(f?.potential_sockets)});
-      setPercent(f?.percent && f.percent>0 ? f.percent : 80);
+      setPercent(searchedPercent(f,item));
       setMatchBase(f ? f.match_base : !item.category);
       setUseIlvl(Boolean(f?.use_ilvl));
       setCorrupted(f?.corrupted || "any");
       setIncludeOffline(f?.status==="any");
+      setFracturedOnly(f?.fractured||[]);
       setDirty(false);
     }catch{
       setResult({error:"Auto search failed."});
@@ -678,7 +776,7 @@ function PriceOverlayModal({
     if(busy)return;
     setBusy(true);
     try{
-      const quote=await query("auto",raw,league,{mods:[],unique:name} as unknown as string[]);
+      const quote=await query("auto",raw,league,{mods:[],tier_default:tierDefault(),instant_only:instantOnly(),auto_retry:autoRetry(),unique:name});
       quote.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
       setPickedUnique(name);
       setResult(quote);
@@ -788,6 +886,7 @@ function PriceOverlayModal({
           {activeIds.length===item.mods.length?"None":"All"}
         </DialogButton>}
         <DialogButton className="exiledeck-btn exiledeck-chip" onClick={closeModal} style={chipStyle(false)}>✕ B</DialogButton>
+        <TradeLinkButton search={result.search} onOpenBrowser={closePriceOverlay} disabled={busy} className="exiledeck-btn exiledeck-chip" style={{...chipStyle(false),marginLeft:"auto"}}/>
       </Focusable>
 
       {/* Compact Filter Chips */}
@@ -796,12 +895,12 @@ function PriceOverlayModal({
           className="exiledeck-btn exiledeck-chip"
           disabled={busy}
           onClick={()=>{
-            const idx=PERCENT_STEPS.indexOf(percent);
-            applyPercent(PERCENT_STEPS[(idx+1)%PERCENT_STEPS.length]);
+            const steps:Percent[]=hasTierMin(item)?["tier",...PERCENT_STEPS]:PERCENT_STEPS;
+            applyPercent(steps[(steps.indexOf(percent)+1)%steps.length]);
           }}
-          style={chipStyle(percent>0)}
+          style={chipStyle(percent!==0)}
         >
-          Roll {percent>0?percent+"%":"Any"}
+          Roll {percentLabel(percent,"Any")}
         </DialogButton>}
         {item.category && item.rarity!=="Unique" && <DialogButton
           className="exiledeck-btn exiledeck-chip"
@@ -817,7 +916,7 @@ function PriceOverlayModal({
           onClick={()=>{setUseIlvl(!useIlvl);setDirty(true)}}
           style={chipStyle(useIlvl)}
         >
-          {useIlvl?`iLvl ${item.ilvl}+`:"iLvl Any"}
+          {useIlvl?`iLvl ${item.ilvl_min ?? item.ilvl}+`:"iLvl Any"}
         </DialogButton>}
         <DialogButton
           className="exiledeck-btn exiledeck-chip"
@@ -837,7 +936,7 @@ function PriceOverlayModal({
           onClick={()=>{setIncludeOffline(!includeOffline);setDirty(true)}}
           style={chipStyle(includeOffline)}
         >
-          {includeOffline?"All Sellers":"Online"}
+          {includeOffline?"All Sellers":instantOnly()?"Instant":"Online"}
         </DialogButton>
         {hasPseudo(item) && <DialogButton
           className="exiledeck-btn exiledeck-chip"
@@ -927,6 +1026,7 @@ function PriceOverlayModal({
               <div style={{fontSize:10,color:"#9bb4c4",marginBottom:3}}>
                 {l.base && l.base!==l.item_name ? l.base : ""}
                 {l.ilvl ? `${l.base && l.base!==l.item_name ? " · " : ""}iLvl ${l.ilvl}` : ""}
+                {l.sockets ? ` · ${l.sockets} ${l.sockets===1?"socket":"sockets"}` : ""}
                 {l.corrupted ? " · CORRUPTED" : ""}
                 {l.age ? ` · ${l.age} ago` : ""}
               </div>
@@ -1001,7 +1101,7 @@ function PriceOverlayModal({
                 }}
               >
                 <span style={{color:isOn?"#64d5bd":"#5a7282",fontWeight:700,marginRight:5}}>{isOn?"☑":"☐"}</span>
-                <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{e.kind==="pseudo"?"[PSEUDO]":"[PROP]"}</span>
+                <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{e.kind==="pseudo"?"[PSEUDO]":e.exceptional?"[EXCEPTIONAL]":"[PROP]"}</span>
                 <span>{extraLabel(e,extraOpts)}</span>
               </DialogButton>
               {isOn && roll!==null && e.id!==SOCKET_ID && <>
@@ -1048,8 +1148,9 @@ function PriceOverlayModal({
                 <span style={{color:isOn?"#64d5bd":"#5a7282",fontWeight:700,marginRight:5}}>{isOn?"☑":"☐"}</span>
                 {covered && <span style={{color:"#6d8291",marginRight:4}}>[in pseudo]</span>}
                 {modPrefix(m) && <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{modPrefix(m)}</span>}
-                <span>{m.label}</span>{m.range_text && <span style={{color:isOn?"#9fd8ff":"#5f7a8c",marginLeft:5}}>({m.range_text.slice(m.range_text.indexOf(" (")+2)}</span>}
+                <span>{modLabel(m)}</span>{m.range_text && <span style={{color:isOn?"#9fd8ff":"#5f7a8c",marginLeft:5}}>({m.range_text.slice(m.range_text.indexOf(" (")+2)}</span>}
               </DialogButton>
+              {isOn && m.fractured_id && <FracturedToggle only={fracturedOnly.includes(m.id)} disabled={busy} onToggle={()=>toggleFractured(m)}/>}
               {isOn && m.roll!==null && <>
                 <DialogButton
                   className="exiledeck-btn exiledeck-chip"
@@ -1059,8 +1160,8 @@ function PriceOverlayModal({
                 >−</DialogButton>
                 <div style={{minWidth:isRangeMod(m)?76:44,textAlign:"center",fontSize:11,fontWeight:700,color:"#78decc",whiteSpace:"nowrap"}}>
                   {isRangeMod(m)
-                    ? rangeText(m.lo!,m.hi!,Object.prototype.hasOwnProperty.call(rangeScales,m.id)?rangeScales[m.id]:rangeScaleForMin(m.lo!,m.hi!,curMin,percent))
-                    : (curMin!==null && curMin!==undefined ? `min ${curMin}` : "Any")}
+                    ? m.tier_range && curMin===m.tier_min ? `≥ ${m.tier_range[0]} to ${m.tier_range[1]}` : rangeText(m.lo!,m.hi!,Object.prototype.hasOwnProperty.call(rangeScales,m.id)?rangeScales[m.id]:rangeScaleForMin(m.lo!,m.hi!,curMin,plainPercent(percent)))
+                    : (curMin!==null && curMin!==undefined ? `min ${m.fractured_share && fracturedOnly.includes(m.id)?Math.max(1,Math.floor(curMin*m.fractured_share)):curMin}` : "Any")}
                 </div>
                 <DialogButton
                   className="exiledeck-btn exiledeck-chip"
@@ -1086,6 +1187,7 @@ function reportOverlayOpen(open:boolean){
 }
 
 function closePriceOverlay(){
+  closeTradeLink();
   const modal=activeModal;
   activeModal=null;
   reportOverlayOpen(false);
@@ -1096,6 +1198,7 @@ function closePriceOverlay(){
 
 function openPriceOverlay(item:Gear,raw:string,league:string,res:Reply){
   void hideOverlay();
+  closeTradeLink();
   if(activeModal){
     try{activeModal.Close()}catch{}
     activeModal=null;
@@ -1279,12 +1382,56 @@ function WaystoneDangerSettings({hotkey}:{hotkey:string}){
   </>;
 }
 
+function ChatCommandSettings({keys,onPick}:{keys:Record<string,string>,onPick:(command:string,key:string)=>void}){
+  const [open,setOpen]=useState(false);
+  return <>
+    <Row><ButtonItem layout="below" onClick={()=>setOpen(!open)}>
+      {open?"Hide":"Edit"} chat command hotkeys ({Object.keys(keys).length}/{CHAT_COMMANDS.length} on)
+    </ButtonItem></Row>
+    {open && <Row><div style={{fontSize:12,color:"#b0c7d5"}}>One press sends one command while Path of Exile 2 is focused.</div></Row>}
+    {open && CHAT_COMMANDS.map(([command,text])=><Row key={command}><DropdownItem
+      label={command}
+      description={text}
+      layout="below"
+      selectedOption={keys[command]||""}
+      rgOptions={CHAT_HOTKEY_OPTIONS}
+      onChange={({data})=>onPick(command,data)}
+    /></Row>)}
+  </>;
+}
+
+function PriceCheckSettings(){
+  const [tier,setTier]=useState(tierDefault);
+  const [instant,setInstant]=useState(instantOnly);
+  const [retry,setRetry]=useState(autoRetry);
+  const [open,setOpen]=useState(false);
+  return <>
+    <Row><ButtonItem layout="below" onClick={()=>setOpen(!open)}>{open?"Hide":"Edit"} price check settings</ButtonItem></Row>
+    {open && <Row><ToggleField
+      label="Start at tier minimum"
+      description={tier?"Rare and magic items: search from the lower end of each mod's tier, but never below 80% of the roll":"Rare and magic items: search from 80% of each roll"}
+      checked={tier}
+      onChange={v=>{setTier(v);localStorage.setItem(tierDefaultKey,String(v))}}/></Row>}
+    {open && <Row><ToggleField
+      label="Instant buyout only"
+      description={instant?"In-person listings are ignored; they are often price fixers":"In-person listings are included"}
+      checked={instant}
+      onChange={v=>{setInstant(v);localStorage.setItem(instantOnlyKey,String(v))}}/></Row>}
+    {open && <Row><ToggleField
+      label="Retry with fewer filters"
+      description={retry?"If nothing is found, Auto searches again with fewer filters":"One search per price check; loosen the filters yourself if nothing is found"}
+      checked={retry}
+      onChange={v=>{setRetry(v);localStorage.setItem(autoRetryKey,String(v))}}/></Row>}
+  </>;
+}
+
 const cardStyle={background:"#122431",borderLeft:"3px solid #64d5bd",padding:"12px",borderRadius:5,fontSize:14,lineHeight:1.5,overflowWrap:"anywhere" as const};
 
-const PERCENT_OPTIONS=[
+const percentOptions=(tier:boolean):{label:string,data:Percent}[]=>[
+  ...(tier?[{label:tierDefault()?"Tier minimum (Default)":"Tier minimum",data:"tier" as const}]:[]),
   {label:"100% (Exact roll)",data:100},
   {label:"90%",data:90},
-  {label:"80% (Default)",data:80},
+  {label:tier && tierDefault()?"80%":"80% (Default)",data:80},
   {label:"70%",data:70},
   {label:"60%",data:60},
   {label:"Any roll (0%)",data:0},
@@ -1300,7 +1447,23 @@ function Panel(){
   const [lookup,setLookup]=useState(false);
   const [hotkey,setHotkey]=useState<string>(getHotkey);
   const [runeHotkey,setRuneHotkey]=useState<string>(getRuneHotkey);
+  const [chatHotkeys,setChatHotkeys]=useState<Record<string,string>>(getChatHotkeys);
   const [hotkeyNote,setHotkeyNote]=useState("");
+  const chatCommandOn=(k:string)=>Object.keys(chatHotkeys).find(command=>chatHotkeys[command]===k);
+  function pickChatHotkey(command:string,k:string){
+    const other=k?chatCommandOn(k):undefined;
+    const owner=k===hotkey?"price-check":k===runeHotkey?"Waystone / rune check":other!==command?other:undefined;
+    if(k&&owner){
+      setHotkeyNote(`${k} is already the ${owner} hotkey. Pick another key.`);
+      return;
+    }
+    const next={...chatHotkeys};
+    if(k)next[command]=k;else delete next[command];
+    setHotkeyNote("");
+    setChatHotkeys(next);
+    localStorage.setItem(chatHotkeysKey,JSON.stringify(next));
+    void setChatHotkeysBackend(next);
+  }
   const visible=useQuickAccessVisible();
   const [status,setStatus]=useState<History>();
   async function refresh(enabled:boolean|null){
@@ -1313,7 +1476,7 @@ function Panel(){
   const [data,setData]=useState<Reply>({});
   const [result,setResult]=useState<Reply>({});
   const [filters,setFilters]=useState<string[]>([]);
-  const [percent,setPercent]=useState<number>(80);
+  const [percent,setPercent]=useState<Percent>(80);
   const [matchBase,setMatchBase]=useState<boolean>(false);
   const [useIlvl,setUseIlvl]=useState<boolean>(false);
   const [corrupted,setCorrupted]=useState<"any"|"true"|"false">("any");
@@ -1338,7 +1501,7 @@ function Panel(){
   function syncFromQuote(quote:Reply,gear?:Gear){
     setFilters(Object.keys(quote.bounds||{}));
     const f=quote.filters;
-    setPercent(f?.percent && f.percent>0 ? f.percent : 80);
+    setPercent(searchedPercent(f,gear));
     setMatchBase(f ? f.match_base : !gear?.category);
     setUseIlvl(Boolean(f?.use_ilvl));
     setCorrupted(f?.corrupted || "any");
@@ -1368,7 +1531,7 @@ function Panel(){
       match_base:matchBase,
       use_ilvl:useIlvl,
       corrupted,
-      status:includeOffline?"any":"available",
+      status:sellerStatus(includeOffline),
     };
     const quote=await query("price",raw,l,payload);
     quote.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
@@ -1417,7 +1580,7 @@ function Panel(){
 
   const searchLabel=isGear
     ? (filters.length
-        ? `Search · ${filters.length} mod${filters.length===1?"":"s"} (${percent>0?percent+"%":"any"})`
+        ? `Search · ${filters.length} mod${filters.length===1?"":"s"} (${percentLabel(percent,"any")})`
         : `Search · ${matchBase||!item?.category?item?.base:"Any "+item?.category_label}`)
     : "Search";
 
@@ -1431,6 +1594,10 @@ function Panel(){
       onChange={({data:hk})=>{
         if(hk===runeHotkey){
           setHotkeyNote(`${hk} is already the Waystone / rune check hotkey. Pick another key.`);
+          return;
+        }
+        if(chatCommandOn(hk)){
+          setHotkeyNote(`${hk} is already the ${chatCommandOn(hk)} hotkey. Pick another key.`);
           return;
         }
         setHotkeyNote("");
@@ -1450,12 +1617,17 @@ function Panel(){
           setHotkeyNote(`${rk} is already the price-check hotkey. Pick another key.`);
           return;
         }
+        if(chatCommandOn(rk)){
+          setHotkeyNote(`${rk} is already the ${chatCommandOn(rk)} hotkey. Pick another key.`);
+          return;
+        }
         setHotkeyNote("");
         setRuneHotkey(rk);
         localStorage.setItem(runeHotkeyKey,rk);
         void setRuneHotkeyBackend(rk);
       }}
     /></Row>
+    <ChatCommandSettings keys={chatHotkeys} onPick={pickChatHotkey}/>
     {hotkeyNote && <Row><div style={{fontSize:12,color:"#ffd487"}}>{hotkeyNote}</div></Row>}
     <Row><div style={{fontSize:12,lineHeight:1.5,color:"#b0c7d5"}}>
       {hotkey}: price check. {runeHotkey}: Expedition Runeshape values, or the Waystone danger check when you hover a Waystone (dangerous mods are marked red/orange on the tooltip).
@@ -1468,6 +1640,7 @@ function Panel(){
     {!!leagues.length && <Row><DropdownItem label="League" layout="below" disabled={!!busy}
       selectedOption={league} rgOptions={leagues.map(label=>({label,data:label}))}
       onChange={({data:l})=>{localStorage.setItem(key,l);setLeague(l);setResult({});setDirty(false)}}/></Row>}
+    <PriceCheckSettings/>
     {!!league && <Row><ToggleField label="Gem lookup" description="Search by name without scanning an item." checked={lookup} onChange={setLookup}/></Row>}
     {lookup && league?<GemLookup key={league} league={league}/>:<>
     <Row><div style={cardStyle}>
@@ -1501,21 +1674,21 @@ function Panel(){
         const checked=filters.includes(m.id);
         const searched=result.bounds && Object.prototype.hasOwnProperty.call(result.bounds,m.id);
         const searchedVal=searched ? result.bounds![m.id] : undefined;
-        const previewMin=calcMin(m.roll,percent);
+        const previewMin=defaultModMin(m,percent);
         const rangeDesc=(scale:number|null,min:number|null|undefined)=>{
           if(scale===null)return "any";
-          const [a,b]=scaledRange(m.lo!,m.hi!,scale);
+          const [a,b]=shownRange(m,scale,min);
           return `≥ ${a} to ${b}` + (min!==null && min!==undefined ? ` (avg ≥ ${min})` : "");
         };
         const desc=checked
           ? (m.roll!==null
               ? (isRangeMod(m)
-                  ? `ON · Roll ${m.lo} to ${m.hi} → Search ${rangeDesc(percent>0?percent:null,previewMin)}` + (searched && !dirty ? ` (used ${rangeDesc(rangeScaleForMin(m.lo!,m.hi!,searchedVal,percent),searchedVal)})` : "")
+                  ? `ON · Roll ${m.lo} to ${m.hi} → Search ${rangeDesc(defaultRangeScale(m,percent),previewMin)}` + (searched && !dirty ? ` (used ${rangeDesc(rangeScaleForMin(m.lo!,m.hi!,searchedVal,plainPercent(percent)),searchedVal)})` : "")
                   : `ON · Roll ${m.roll} → Search min ${previewMin ?? "any"}` + (searched && !dirty ? ` (used min ${searchedVal ?? "any"})` : ""))
               : "ON · Mod present")
           : (m.roll!==null ? (isRangeMod(m) ? `OFF · Roll ${m.lo} to ${m.hi} (ignored)` : `OFF · Roll ${m.roll} (ignored)`) : "OFF · Ignored");
         return <Row key={m.id || i}><ToggleField
-          label={modPrefix(m)+m.label}
+          label={modPrefix(m)+modLabel(m)}
           description={desc}
           checked={checked}
           disabled={!!busy}
@@ -1528,7 +1701,7 @@ function Panel(){
     {isGear && <>
       <Row><div style={{fontSize:13,color:"#78decc",fontWeight:600}}>Search options</div></Row>
       {!!item?.mods.length && <Row><DropdownItem label="Minimum roll %" layout="below" disabled={!!busy}
-        selectedOption={percent} rgOptions={PERCENT_OPTIONS}
+        selectedOption={percent} rgOptions={percentOptions(hasTierMin(item))}
         onChange={({data:p})=>{setPercent(p);setDirty(true)}}/></Row>}
       {item?.category && item.rarity!=="Unique" && <Row><ToggleField
         label={`Exact base (${item.base})`}
@@ -1537,8 +1710,8 @@ function Panel(){
         disabled={!!busy}
         onChange={v=>{setMatchBase(v);setDirty(true)}}/></Row>}
       {item?.ilvl && <Row><ToggleField
-        label={`Min Item Level (${item.ilvl}+)`}
-        description={useIlvl?`Only items with iLvl ≥ ${item.ilvl}`:"Any item level"}
+        label={`Min Item Level (${item.ilvl_min ?? item.ilvl}+)`}
+        description={useIlvl?`Only items with iLvl ≥ ${item.ilvl_min ?? item.ilvl}`:"Any item level"}
         checked={useIlvl}
         disabled={!!busy}
         onChange={v=>{setUseIlvl(v);setDirty(true)}}/></Row>}
@@ -1547,7 +1720,7 @@ function Panel(){
         onChange={({data:c})=>{setCorrupted(c);setDirty(true)}}/></Row>
       <Row><ToggleField
         label="Include offline sellers"
-        description={includeOffline?"Showing online & offline listings":"Online / instant buyout only"}
+        description={includeOffline?"Showing online & offline listings":instantOnly()?"Instant buyout only":"Instant buyout and online in-person sellers"}
         checked={includeOffline}
         disabled={!!busy}
         onChange={v=>{setIncludeOffline(v);setDirty(true)}}/></Row>
@@ -1601,7 +1774,7 @@ export default definePlugin(()=>{
   const closer=addEventListener("close_overlay",()=>{closePriceOverlay()});
   void settings(getStored(modeKey,"DeckQuote.runeshape")==="true");
   // Send the Waystone / rune key first so a price-check key saved as F10 is not refused as a conflict.
-  void setRuneHotkeyBackend(getRuneHotkey()).then(()=>setHotkeyBackend(getHotkey())).catch(()=>{});
+  void setRuneHotkeyBackend(getRuneHotkey()).then(()=>setHotkeyBackend(getHotkey())).then(()=>setChatHotkeysBackend(getChatHotkeys())).catch(()=>{});
   void setWaystoneOff(dangerOff());
   return {
     onDismount:()=>{

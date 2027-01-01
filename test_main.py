@@ -1,6 +1,9 @@
 import asyncio
+import contextlib
 import os
+import tempfile
 import inspect
+import re
 import unittest, time, types
 from unittest.mock import patch
 import main
@@ -101,20 +104,6 @@ class NetworkTests(unittest.TestCase):
         self.assertNotIn('poe.ninja',main.wait_until)
         run.assert_not_called()
 
-    def test_ggg_rate_limit_headers(self):
-        main.rate_windows.clear()
-        main.wait_until.clear()
-        with patch('main._save_rate_state'):
-            main.update_ggg_limits('Search', {
-                'X-Rate-Limit-Policy': 'trade-search-request-limit',
-                'X-Rate-Limit-Ip': '5:10:60,15:60:120',
-                'X-Rate-Limit-Ip-State': '5:10:0,6:60:0',
-            })
-        self.assertIn('Trade', main.wait_until)
-        self.assertGreater(main.wait_until['Trade'], main.time.monotonic() + 5)
-        main.rate_windows.clear()
-        main.wait_until.clear()
-
     @patch('main.urlopen')
     def test_non_json(self,open_url):
         response=open_url.return_value.__enter__.return_value
@@ -171,7 +160,7 @@ class AutoTests(_NoLiveItems):
             self.assertTrue(call.args[0].endswith('/Standard'))
             self.assertEqual(q['type'],'Gold Ring')
             self.assertEqual(q['filters']['type_filters']['filters']['rarity']['option'],'rare')
-            self.assertEqual(q['status']['option'],'available')
+            self.assertEqual(q['status']['option'],'securable')
 
     @patch('main.request')
     def test_no_matches(self,req,_):
@@ -185,7 +174,7 @@ class AutoTests(_NoLiveItems):
     @patch('main.request')
     def test_unique_stays_unique(self,req,_,__):
         req.side_effect=[self.empty,self.hit,self.offer]
-        r=main.run('auto','Rarity: Unique\nAstramentis\nStellar Amulet','Standard',[])
+        r=main.run('auto','Rarity: Unique\nAstramentis\nStellar Amulet','Standard',dict(mods=[],instant_only=False))
         self.assertIn('Offline possible',r['match'])
         self.assertEqual(req.call_args_list[1].args[1]['query']['name'],'Astramentis')
         self.assertEqual(req.call_args_list[1].args[1]['query']['status']['option'],'any')
@@ -266,7 +255,7 @@ class GemTests(_NoLiveItems):
     @patch('main.request')
     def test_same_gem_across_fallback(self,req,_):
         req.return_value={'total':0,'result':[]}
-        data=main.run('auto','Rarity: Gem\nSpark\n--------\nLevel: 18\nQuality: 0\nSockets: 4','Standard',[])
+        data=main.run('auto','Rarity: Gem\nSpark\n--------\nLevel: 18\nQuality: 0\nSockets: 4','Standard',dict(mods=[],instant_only=False))
         self.assertEqual((data['total'],data['sample']),('0',0))
         q1,q2=[call.args[1]['query'] for call in req.call_args_list]
         self.assertEqual((q1['status']['option'],q2['status']['option']),('available','any'))
@@ -385,7 +374,7 @@ class OverlayTests(_NoLiveItems):
         sent_q = req.call_args_list[0].args[1]['query']
         self.assertEqual(sent_q['type'], 'Gold Ring')
         self.assertEqual(sent_q['status'], {'option': 'any'})
-        self.assertEqual(sent_q['filters']['type_filters']['filters']['ilvl'], {'min': 84})
+        self.assertEqual(sent_q['filters']['type_filters']['filters']['ilvl'], {'min': 82})
         self.assertEqual(sent_q['filters']['misc_filters']['filters']['corrupted'], {'option': 'false'})
 
     def test_currency_icon_attachment(self):
@@ -568,6 +557,23 @@ class FeedbackTests(_NoLiveItems):
         self.assertEqual(clean['sockets'], 1)
         self.assertEqual(clean['potential_sockets'], 1)
 
+    def test_damage_with_thousands_separator(self):
+        for text, average in (('414-1,043 (augmented)', 728.5), ('1,020-1,500', 1260),
+                              ('999-1000', 999.5), ('10-20, 5-30', 32.5),
+                              ('10-1,020 (fire), 1,005-1,030 (cold)', 1532.5)):
+            with self.subTest(text=text):
+                self.assertEqual(main._damage_average(text), average)
+        item = self.parse(BOW.replace('50-100', '414-1,043 (augmented)'))
+        # 728.5 x 1.2 = 874.2
+        self.assertEqual(self.extras(item)['equipment.pdps']['current'], 874.2)
+
+    def test_defences_from_one_thousand(self):
+        for key, name in (('ar', 'Armour'), ('ev', 'Evasion Rating'), ('es', 'Energy Shield'),
+                          ('ward', 'Runic Ward'), ('spirit', 'Spirit')):
+            for value in ('3075', '3,075'):
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(main.parse_properties(f'{name}: {value} (augmented)')[key], 3075)
+
     def test_weapon_dps(self):
         item = self.parse(BOW)
         ex = self.extras(item)
@@ -580,6 +586,36 @@ class FeedbackTests(_NoLiveItems):
         self.assertEqual(ex['equipment.dps']['potential'], 147)
         self.assertEqual(item['sockets'], 0)
         self.assertEqual(item['potential_sockets'], 2)
+
+    def test_single_element_weapon_dps(self):
+        for element in ('Fire', 'Cold', 'Lightning'):
+            with self.subTest(element=element):
+                line = f'{element} Damage: 10-270 ({element.lower()})'
+                item = self.parse(BOW.replace('Elemental Damage: 10-20, 5-30', line))
+                ex = self.extras(item)
+                # 140 x 1.2 = 168
+                self.assertEqual(ex['equipment.edps']['current'], 168)
+                self.assertEqual(ex['equipment.dps']['current'], 258)
+                # only the physical part scales with quality
+                self.assertEqual(ex['equipment.edps']['potential'], 168)
+                self.assertEqual(ex['equipment.dps']['potential'], 276)
+                self.assertNotIn(line, item.get('unmatched', []))
+
+    def test_elemental_damage_is_counted_once(self):
+        singles = 'Fire Damage: 10-20 (fire)\nCold Damage: 5-30 (cold)'
+        combined = 'Elemental Damage: 10-20 (fire), 5-30 (cold)'
+        for lines in (singles, combined, combined + '\n' + singles, singles + '\n' + combined):
+            with self.subTest(lines=lines):
+                self.assertEqual(main.parse_properties(lines)['ele'], 32.5)
+
+    def test_element_damage_mods_are_not_properties(self):
+        mods = ('Adds 10 to 273 Lightning Damage', '40% increased Fire Damage',
+                '109% increased Elemental Damage with Attacks',
+                'Lightning Damage from Hits Contributes 20% to Chill')
+        item = self.parse(BOW + '--------\n' + '\n'.join(mods) + '\n')
+        self.assertEqual(self.extras(item)['equipment.edps']['current'], 39)
+        for mod in mods:
+            self.assertIn(mod, item['unmatched'])
 
     def test_auto_query_uses_pseudos_and_equipment_filters(self):
         raw = GLOVES.replace("--------\nCorrupted\n", "")
@@ -617,6 +653,283 @@ class FeedbackTests(_NoLiveItems):
         ids = [f['id'] for f in q['stats'][0]['filters']]
         self.assertIn('explicit.stat_3372524247', ids)
         self.assertNotIn('pseudo.pseudo_total_elemental_resistance', ids)
+
+
+class OpenAffixTests(_NoLiveItems):
+    PREFIX = 'pseudo.pseudo_number_of_empty_prefix_mods'
+    SUFFIX = 'pseudo.pseudo_number_of_empty_suffix_mods'
+    P = '{ Prefix Modifier "Hale" (Tier: 5) }\n+80(70-84) to maximum Life\n'
+    S = '{ Suffix Modifier "of the Whelpling" (Tier: 8) }\n+25(20-29)% to Fire Resistance\n'
+
+    def raw(self, mods, rarity='Rare', item_class='Rings', implicit='', tail=''):
+        name = 'Doom Circle\nGold Ring' if rarity == 'Rare' else 'Hale Gold Ring'
+        return (f'Item Class: {item_class}\nRarity: {rarity}\n{name}\n--------\nItem Level: 80\n--------\n'
+                f'{implicit}{mods}{tail}')
+
+    def open_rows(self, raw):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        return {e['id']: e['roll'] for e in item.get('extras', []) if 'number_of_empty' in e['id']}
+
+    def query(self, raw, selected, auto=False):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(item, 'Standard', selected, auto=auto)
+        return res, req.call_args_list[0].args[1]['query']['stats'][0]['filters']
+
+    def test_one_row_per_open_side(self):
+        self.assertEqual(self.open_rows(self.raw(self.P * 2 + self.S * 3)), {self.PREFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S)), {self.SUFFIX: 2})
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S * 2)), {self.PREFIX: 2, self.SUFFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S * 3)), {})
+
+    def test_maximum_depends_on_rarity_and_class(self):
+        self.assertEqual(self.open_rows(self.raw(self.P, rarity='Magic')), {self.SUFFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S, rarity='Magic')), {})
+        for item_class in ('Jewels', 'Tablet'):
+            self.assertEqual(self.open_rows(self.raw(self.P + self.S * 2, item_class=item_class)), {self.PREFIX: 1})
+
+    def test_hybrid_special_and_unrevealed_affixes_use_one_slot_each(self):
+        mods = ('{ Prefix Modifier "Pangolin\'s" (Tier: 3) }\n+52(42-57) to Armour\n28(27-32)% increased Armour\n'
+                '{ Desecrated Prefix Modifier "Healthy" (Tier: 12) }\n+24(20-29) to maximum Life\n'
+                '{ Fractured Suffix Modifier "of the Hunt" (Tier: 1) }\n+2 to Level of all Projectile Skills\n'
+                '{ Crafted Suffix Modifier "of Fury" (Tier: 2) — Damage, Critical }\n28(25-29)% increased Critical Damage Bonus\n'
+                '{ Suffix Modifier "Veiled" }\nDesecrated Suffix\n')
+        self.assertEqual(self.open_rows(self.raw(mods)), {self.PREFIX: 1})
+
+    def test_allowed_modifier_lines_shift_the_maximum(self):
+        implicit = '{ Implicit Modifier }\n+1 Prefix Modifier allowed\n-1 Suffix Modifier allowed\n--------\n'
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S * 2, implicit=implicit)), {self.PREFIX: 1})
+        implicit = '{ Implicit Modifier }\n-2 Prefix Modifiers allowed\n+2 Suffix Modifiers allowed\n--------\n'
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S * 3, implicit=implicit)), {self.SUFFIX: 2})
+
+    def test_no_row_when_unmodifiable_or_unknown(self):
+        for state in ('Corrupted', 'Mirrored', 'Sanctified'):
+            self.assertEqual(self.open_rows(self.raw(self.P, tail=f'--------\n{state}\n')), {})
+        # A plain copy has no affix headers, so the open slots are unknown.
+        self.assertEqual(self.open_rows(self.raw('+80 to maximum Life\n')), {})
+        self.assertEqual(self.open_rows(self.raw(self.P, rarity='Unique')), {})
+
+    def test_no_row_for_waystones(self):
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S, item_class='Waystones')), {})
+
+    def test_row_is_optional_and_searches_the_full_count(self):
+        raw = self.raw(self.P * 3 + self.S)
+        _, filters = self.query(raw, [], auto=True)
+        self.assertNotIn(self.SUFFIX, [f['id'] for f in filters])
+        # The count does not follow Min %, and it stays available with individual mods.
+        res, filters = self.query(raw, dict(mods=[], props={self.SUFFIX: None}, pseudo=False, percent=50))
+        self.assertEqual(filters, [{'id': self.SUFFIX, 'value': {'min': 2}}])
+        self.assertIn('Empty Suffix Modifiers: 2 · ≥ 2', res['details'])
+        _, filters = self.query(raw, dict(mods=[], props={self.SUFFIX: 1}))
+        self.assertEqual(filters, [{'id': self.SUFFIX, 'value': {'min': 1}}])
+
+    def test_both_sides_are_searched_separately_or_together(self):
+        raw = self.raw(self.P + self.S * 2)
+        _, filters = self.query(raw, dict(mods=[], props={self.PREFIX: None}))
+        self.assertEqual(filters, [{'id': self.PREFIX, 'value': {'min': 2}}])
+        _, filters = self.query(raw, dict(mods=[], props={self.PREFIX: None, self.SUFFIX: None}))
+        self.assertEqual(filters, [{'id': self.PREFIX, 'value': {'min': 2}}, {'id': self.SUFFIX, 'value': {'min': 1}}])
+
+
+class ExceptionalItemTests(_NoLiveItems):
+    """Items above the normal socket count or above 20% quality."""
+
+    def gear(self, item_class, base, sockets=0, quality=0, rarity='Normal', corrupted=False):
+        name = base if rarity in ('Normal', 'Magic') else f'Doom Shell\n{base}'
+        raw = f'Item Class: {item_class}\nRarity: {rarity}\n{name}\n--------\n'
+        if quality:
+            raw += f'Quality: +{quality}% (augmented)\n'
+        raw += 'Armour: 300\n--------\n'
+        if sockets:
+            raw += 'Sockets: ' + 'S ' * sockets + '\n--------\n'
+        raw += 'Item Level: 80\n'
+        return raw + ('--------\nCorrupted\n' if corrupted else '')
+
+    def auto(self, raw, selected=(), auto=True):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(item, 'Standard', selected if selected else [], auto=auto)
+        self.assertEqual(req.call_count, 2)  # one search, one fetch
+        f = req.call_args_list[0].args[1]['query']['filters']
+        return dict(item=item, res=res,
+                    sockets=f.get('equipment_filters', {}).get('filters', {}).get('rune_sockets'),
+                    quality=f['type_filters']['filters'].get('quality'),
+                    corrupted=f.get('misc_filters', {}).get('filters', {}).get('corrupted'))
+
+    def test_extra_socket_is_searched(self):
+        for item_class, normal in (('Body Armours', 2), ('Two Hand Maces', 2), ('Talismans', 2),
+                                   ('Boots', 1), ('Foci', 1), ('Wands', 1)):
+            with self.subTest(item_class=item_class):
+                got = self.auto(self.gear(item_class, 'Exceptional Test Base', normal + 1))
+                self.assertEqual(got['item']['exceptional'], [f'{normal + 1} sockets'])
+                self.assertEqual(got['sockets'], {'min': normal + 1})
+                self.assertIsNone(got['quality'])
+                self.assertEqual(got['res']['match'], 'Exceptional base')
+                plain = self.auto(self.gear(item_class, 'Test Base', normal))
+                self.assertNotIn('exceptional', plain['item'])
+                self.assertIsNone(plain['sockets'])
+                self.assertIsNone(plain['corrupted'])
+                self.assertEqual(plain['res']['match'], 'Same base')
+
+    def test_overquality_is_searched_with_its_exact_value(self):
+        got = self.auto(self.gear('Body Armours', 'Exceptional Soldier Cuirass', 2, 27))
+        self.assertEqual(got['item']['exceptional'], ['27% quality'])
+        self.assertEqual(got['quality'], {'min': 27})
+        self.assertIsNone(got['sockets'])
+        plain = self.auto(self.gear('Body Armours', 'Superior Soldier Cuirass', 2, 20))
+        self.assertNotIn('exceptional', plain['item'])
+        self.assertIsNone(plain['quality'])
+
+    def test_rare_searches_sockets_but_only_offers_overquality(self):
+        got = self.auto(self.gear('Body Armours', 'Soldier Cuirass', 3, 27, rarity='Rare'))
+        self.assertEqual(got['sockets'], {'min': 3})
+        self.assertIsNone(got['quality'])
+        opts = dict(mods=[], props={'type.quality': 25}, percent=80)
+        self.assertEqual(self.auto(self.gear('Body Armours', 'Soldier Cuirass', 3, 27, rarity='Rare'),
+                                   opts, auto=False)['quality'], {'min': 25})
+
+    def test_corrupted_listings_do_not_price_a_clean_exceptional_item(self):
+        clean = self.auto(self.gear('Boots', 'Exceptional Test Boots', 2))
+        self.assertEqual(clean['corrupted'], {'option': 'false'})
+        self.assertEqual(clean['res']['filters']['corrupted'], 'false')
+        corrupted = self.auto(self.gear('Boots', 'Test Boots', 2, corrupted=True))
+        self.assertEqual(corrupted['sockets'], {'min': 2})
+        self.assertIsNone(corrupted['corrupted'])
+
+    def test_listing_shows_its_socket_count(self):
+        # Shape of a fetched listing; filled sockets name their augment type.
+        item = {'baseType': 'Arcane Raiment', 'sockets': [
+            {'group': 0, 'type': 'rune'}, {'group': 1, 'type': 'rune', 'item': 'rune'}, {'group': 2, 'type': 'rune'}]}
+        self.assertEqual(main.summarize_listed_item(item)['sockets'], 3)
+        for sockets in ([], None):
+            self.assertNotIn('sockets', main.summarize_listed_item({'baseType': 'Gold Ring', 'sockets': sockets}))
+
+    def test_unique_socket_counts_and_jewellery_are_not_exceptional(self):
+        cases = (
+            'Item Class: Body Armours\nRarity: Unique\nMorior Invictus\nGrand Regalia\n--------\nSockets: S S S S\n',
+            'Item Class: Helmets\nRarity: Unique\nTest Helmet\n--------\nSockets: S S S S\n--------\nUnidentified\n',
+            'Item Class: Rings\nRarity: Rare\nDoom Loop\nGrasping Ring\n--------\n'
+            'Quality (Life Modifiers): +40% (augmented)\n--------\nSockets: S\n',
+        )
+        for raw in cases:
+            with self.subTest(raw=raw), patch('main.request', return_value=STATS_FIXTURE):
+                self.assertNotIn('exceptional', main.parse(raw))
+
+
+class SpecialModSearchTests(unittest.TestCase):
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [{'id': 'explicit.life', 'text': '# to maximum Life'},
+                                       {'id': 'explicit.ms', 'text': '#% increased Movement Speed'}]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.life', 'text': '# to maximum Life'},
+                                        {'id': 'fractured.only', 'text': '#% increased Mana Regeneration Rate'}]},
+        {'id': 'desecrated', 'entries': [{'id': 'desecrated.ms', 'text': '#% increased Movement Speed'}]},
+    ]}
+
+    def mods(self, lines):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse('Rarity: Rare\nStorm Stride\nSekhema Sandals\n--------\n' + lines)['mods']
+
+    def test_fractured_and_desecrated_search_the_normal_modifier(self):
+        # The explicit id also matches fractured and desecrated rolls, not the other way round.
+        mods = self.mods('+113 to maximum Life (fractured)\n30% increased Movement Speed (desecrated)')
+        self.assertEqual([m['id'] for m in mods], ['explicit.life', 'explicit.ms'])
+
+    def test_kind_stays_visible(self):
+        mods = self.mods('+113 to maximum Life (fractured)\n30% increased Movement Speed (desecrated)')
+        self.assertEqual([m['kind'] for m in mods], ['fractured', 'desecrated'])
+
+    def test_modifier_without_a_normal_id_keeps_its_own(self):
+        mods = self.mods('20% increased Mana Regeneration Rate (fractured)')
+        self.assertEqual([(m['id'], m['kind']) for m in mods], [('fractured.only', 'fractured')])
+
+
+class ItemLevelCapTests(unittest.TestCase):
+    def minimum(self, category, ilvl, rarity='Rare'):
+        return main.search_ilvl(dict(category=category, ilvl=ilvl, rarity=rarity))
+
+    def test_level_above_the_last_tier_is_capped(self):
+        for category, cap in [('armour.chest', 82), ('accessory.ring', 82), ('weapon.bow', 82),
+                              ('weapon.sceptre', 82), ('weapon.wand', 80), ('weapon.staff', 80)]:
+            with self.subTest(category=category):
+                self.assertEqual(self.minimum(category, 84), cap)
+                self.assertEqual(self.minimum(category, cap), cap)
+
+    def test_lower_level_is_kept(self):
+        self.assertEqual(self.minimum('armour.chest', 81), 81)
+        self.assertEqual(self.minimum('weapon.wand', 75), 75)
+
+    def test_exact_level_without_a_known_cap(self):
+        self.assertEqual(self.minimum('map.waystone', 84), 84)
+        self.assertEqual(self.minimum(None, 84), 84)
+        self.assertEqual(self.minimum('armour.chest', 84, 'Unique'), 84)
+
+    def test_parsed_item_carries_the_searched_level(self):
+        item = main.parse('Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\nItem Level: 84\n')
+        self.assertEqual((item['ilvl'], item['ilvl_min']), (84, 80))
+
+
+class FracturedOnlyTests(_NoLiveItems):
+    RAW = ('Item Class: Boots\nRarity: Rare\nStorm Stride\nSekhema Sandals\n--------\nItem Level: 80\n--------\n'
+           '30% increased Movement Speed (fractured)\n+112 to maximum Life\n')
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [{'id': 'explicit.life', 'text': '# to maximum Life'},
+                                       {'id': 'explicit.ms', 'text': '#% increased Movement Speed'}]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.life', 'text': '# to maximum Life'},
+                                        {'id': 'fractured.ms', 'text': '#% increased Movement Speed'}]},
+    ]}
+
+    def item(self):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(self.RAW)
+
+    def search(self, selected, auto=False):
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(self.item(), 'Standard', selected, auto=auto)
+        self.assertEqual(req.call_count, 2)  # one search, one fetch
+        return res, req.call_args_list[0].args[1]['query']['stats'][0]['filters']
+
+    def test_only_fractured_mods_offer_the_fractured_id(self):
+        mods = {m['id']: m for m in self.item()['mods']}
+        self.assertEqual(mods['explicit.ms']['fractured_id'], 'fractured.ms')
+        self.assertNotIn('fractured_id', mods['explicit.life'])
+
+    def test_any_is_the_default(self):
+        for selected, auto in ((dict(mods={'explicit.ms': 30}), False), ([], True)):
+            res, filters = self.search(selected, auto)
+            self.assertIn('explicit.ms', [f['id'] for f in filters])
+            self.assertNotIn('fractured.ms', [f['id'] for f in filters])
+            self.assertEqual(res['filters']['fractured'], [])
+
+    def test_forced_mod_is_searched_as_fractured(self):
+        res, filters = self.search(dict(mods={'explicit.ms': 30, 'explicit.life': 90}, fractured=['explicit.ms']))
+        self.assertEqual(filters, [{'id': 'fractured.ms', 'value': {'min': 30}},
+                                   {'id': 'explicit.life', 'value': {'min': 90}}])
+        # The overlay keeps using the normal id for selection and minimum.
+        self.assertEqual(res['bounds'], {'explicit.ms': 30, 'explicit.life': 90})
+        self.assertEqual(res['filters']['fractured'], ['explicit.ms'])
+        self.assertTrue(any('fractured only' in d for d in res['details']))
+
+    def test_sum_with_a_normal_roll_searches_only_the_fractured_share(self):
+        raw = self.RAW.replace('+112 to maximum Life\n', '+90 to maximum Life\n+30 to maximum Life (fractured)\n')
+        with patch('main.request', return_value=self.STATS):
+            item = main.parse(raw)
+        life = next(m for m in item['mods'] if m['id'] == 'explicit.life')
+        self.assertEqual((life['roll'], life['fractured_id'], life['fractured_share']), (120, 'fractured.life', 0.25))
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            main.price(item, 'Standard', dict(mods={'explicit.life': 100}, fractured=['explicit.life']))
+        self.assertEqual(req.call_args_list[0].args[1]['query']['stats'][0]['filters'],
+                         [{'id': 'fractured.life', 'value': {'min': 25}}])
+
+    def test_force_needs_a_selected_fractured_mod(self):
+        _, filters = self.search(dict(mods={'explicit.life': 90}, fractured=['explicit.ms', 'explicit.life', 'x']))
+        self.assertEqual(filters, [{'id': 'explicit.life', 'value': {'min': 90}}])
 
 
 class IdleMemoryTests(unittest.TestCase):
@@ -1091,6 +1404,21 @@ class V13Tests(_NoLiveItems):
         self.assertEqual([(r['amount'], r.get('count', 1)) for r in rows], [('1', 2), ('1', 1), ('2', 1)])
         self.assertFalse(any('_seller' in r for r in rows))
 
+    def test_reply_names_the_search_it_came_from(self):
+        league = 'Some League'
+        item = dict(name='Gold Ring', base='Gold Ring', rarity='Normal', mods=[])
+        hit = {'result': ['1'], 'id': 'first', 'total': 1}
+        fetched = {'result': [{'listing': {'price': {'amount': 1, 'currency': 'exalted'}}, 'item': {}}]}
+        none = {'result': [], 'id': 'second', 'total': 0}
+        for auto in (True, False):
+            with self.subTest(auto=auto), patch('main.leagues', return_value=[league]):
+                with patch('main.request', side_effect=[hit, fetched]):
+                    self.assertEqual(main.price(item, league, [], auto)['search'], {'league': league, 'id': 'first'})
+                with patch('main.request', return_value=none):
+                    reply = main.price(item, league, [], auto)
+                self.assertIn('error', reply)
+                self.assertEqual(reply['search'], {'league': league, 'id': 'second'})
+
 WAYSTONE = '''Item Class: Waystones
 Rarity: Rare
 Twisted Vector
@@ -1142,6 +1470,210 @@ class WaystoneTests(unittest.TestCase):
         self.assertEqual(main.locate_mods(mods, [])['boxes'], {})
 
 
+TIER_STATS = {'result': [
+    {'id': 'explicit', 'entries': [
+        {'id': 'life', 'text': '# to maximum Life'},
+        {'id': 'ms', 'text': '#% increased Movement Speed'},
+        {'id': 'minion', 'text': '# to Level of all Minion Skills'},
+        {'id': 'fire', 'text': '#% to Fire Resistance'},
+        {'id': 'cold', 'text': '#% to Cold Resistance'},
+        {'id': 'phys', 'text': 'Adds # to # Physical Damage to Attacks'},
+    ]},
+]}
+TIER_HEAD = 'Item Class: Boots\nRarity: Rare\nStorm Stride\nExpert Greaves\n--------\nItem Level: 82\n--------\n'
+
+
+class TierMinimumTests(_NoLiveItems):
+    def parse(self, body, head=TIER_HEAD):
+        with patch('main.request', return_value=TIER_STATS):
+            return main.parse(head + body)
+
+    def tier_mins(self, item):
+        return {m['id']: m.get('tier_min') for m in item['mods']}
+
+    def test_lower_end_of_range_or_exact_value(self):
+        item = self.parse(
+            '{ Prefix Modifier "Vigorous" (Tier: 2) }\n+120(110-129) to maximum Life\n'
+            '{ Prefix Modifier "Fast" (Tier: 1) }\n35% increased Movement Speed\n'
+            '{ Suffix Modifier "of Minions" (Tier: 3) }\n+3 to Level of all Minion Skills\n'
+            '{ Suffix Modifier "of Flames" (Tier: 4) }\n+19(21-25)% to Fire Resistance\n')
+        # A roll below its range must not exclude the item itself.
+        self.assertEqual(self.tier_mins(item), {'life': 110, 'ms': 35, 'minion': 3, 'fire': 19})
+
+    def test_two_value_mod_averages_lower_ends(self):
+        for line, low in (('Adds 10(8-12) to 20(18-24)', [8, 18]), ('Adds 1 to 20(18-24)', [1, 18])):
+            mod = self.parse('{ Prefix Modifier "Flaring" (Tier: 1) }\n' + line + ' Physical Damage to Attacks\n')['mods'][0]
+            self.assertEqual(mod['tier_range'], low)
+            self.assertEqual(mod['tier_min'], sum(low) // 2)
+            self.assertIn(f'min {low[0]} to {low[1]} (avg', main.format_mod_bound(mod, mod['tier_min']))
+
+    def test_wide_tier_never_goes_below_80_percent(self):
+        item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n+150(100-150) to maximum Life\n'
+                          '{ Prefix Modifier "Flaring" (Tier: 1) }\nAdds 54(37-55) to 94(63-94) Physical Damage to Attacks\n')
+        phys = next(m for m in item['mods'] if m['id'] == 'phys')
+        self.assertEqual(self.tier_mins(item), {'life': 120, 'phys': main.range_query_min(54, 94, 80)})
+        # The shown range is the scaled roll then, not the tier's lower ends.
+        self.assertIn('min 43 to 75 (avg', main.format_mod_bound(phys, phys['tier_min']))
+
+    def test_pseudo_total_never_goes_below_80_percent(self):
+        item = self.parse('{ Suffix Modifier "of Flames" (Tier: 4) }\n+15(11-15)% to Fire Resistance\n'
+                          '{ Suffix Modifier "of Ice" (Tier: 4) }\n+15(11-15)% to Cold Resistance\n')
+        pseudo = next(e for e in item['extras'] if e['id'] == main.PSEUDO_IDS['ele_res'])
+        self.assertEqual(pseudo['tier_min'], 24)  # 80% of 30, above 11 + 11
+
+    def test_reversed_and_negative_ranges(self):
+        for line, minimum in (('+120(129-110) to maximum Life', 110), ('+5(-10-10) to maximum Life', 4)):
+            item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n' + line + '\n')
+            bounds = next(main.plans(item, dict(mods=['life'], percent='tier'), False))[1]
+            self.assertEqual(bounds, {'life': minimum})
+
+    def test_pseudo_total_sums_lower_ends(self):
+        item = self.parse('{ Suffix Modifier "of Flames" (Tier: 4) }\n+24(21-25)% to Fire Resistance\n'
+                          '{ Suffix Modifier "of Ice" (Tier: 1) }\n+45(41-45)% to Cold Resistance\n')
+        pseudo = next(e for e in item['extras'] if e['id'] == main.PSEUDO_IDS['ele_res'])
+        self.assertEqual((pseudo['roll'], pseudo['tier_min']), (69, 62))
+        bounds = next(main.plans(item, [], True))[1]
+        self.assertEqual(bounds[pseudo['id']], 62)
+
+    def test_auto_tier_minimum_adds_no_search(self):
+        item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n+120(110-129) to maximum Life\n'
+                          '{ Prefix Modifier "Fast" (Tier: 1) }\n35% increased Movement Speed\n')
+        steps = list(main.plans(item, [], True))
+        self.assertEqual([s[1] for s in steps], [{'ms': 35, 'life': 110}, {'ms': 21}])
+        self.assertEqual([s[2] for s in steps], ['2 mods · Tier min', '1 mod · 60%'])
+        self.assertEqual([s[3]['percent'] for s in steps], ['tier', 60])
+        switched_off = list(main.plans(item, dict(mods=[], tier_default=False), True))
+        self.assertEqual(len(steps), len(switched_off))
+
+    def test_auto_tier_start_can_be_switched_off(self):
+        item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n+120(110-129) to maximum Life\n')
+        steps = list(main.plans(item, dict(mods=[], tier_default=False), True))
+        self.assertEqual(steps[0][1], {'life': 96})
+        self.assertEqual([s[3]['percent'] for s in steps], [80, 0])
+        # The setting only changes where Auto starts; the tier stays available as a manual choice.
+        manual = dict(mods=['life'], percent='tier', tier_default=False)
+        self.assertEqual(next(main.plans(item, manual, False))[1], {'life': 110})
+        self.assertEqual(next(main.plans(item, dict(mods=[], tier_default=True), True))[1], {'life': 110})
+
+    def test_side_panel_saves_tier_default(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('label="Start at tier minimum"', src)
+        self.assertIn('localStorage.setItem(tierDefaultKey,String(v))', src)
+        self.assertEqual(src.count('query("auto"'), src.count('tier_default:tierDefault()'))
+
+    def test_manual_tier_option(self):
+        item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n+120(110-129) to maximum Life\n')
+        for percent, minimum in (('tier', 110), (90, 108), ('bogus', 96)):
+            bounds = next(main.plans(item, dict(mods=['life'], percent=percent), False))[1]
+            self.assertEqual(bounds, {'life': minimum})
+
+    def test_without_advanced_text_keeps_percent(self):
+        item = self.parse('+120 to maximum Life\n')
+        self.assertEqual(self.tier_mins(item), {'life': None})
+        self.assertEqual(next(main.plans(item, [], True))[1], {'life': 96})
+        self.assertEqual(next(main.plans(item, dict(mods=['life'], percent='tier'), False))[1], {'life': 96})
+
+    def test_properties_keep_percent(self):
+        item = self.parse('{ Prefix Modifier "Vigorous" (Tier: 2) }\n+120(110-129) to maximum Life\n',
+                          TIER_HEAD.replace('Item Level', 'Armour: 200\nItem Level'))
+        opts = dict(mods=['life'], percent='tier', potential_quality=False)
+        self.assertEqual(next(main.plans(item, opts, False))[1], {'life': 110, 'equipment.ar': 160})
+
+    def test_uniques_have_no_tier_minimum(self):
+        with patch('main.request', return_value=STATS):
+            item = main.parse(UNIQUE)
+        self.assertFalse(any('tier_min' in m for m in item['mods']))
+        self.assertEqual(next(main.plans(item, [], True))[3]['percent'], 80)
+
+
+class InstantBuyoutTests(_NoLiveItems):
+    RARE = dict(name='Grim Knot', base='Gold Ring', rarity='Rare',
+                mods=[dict(label='+90 to maximum Life', id='life', roll=90, min=72)])
+    UNIQUE = dict(name='Astramentis', base='Stellar Amulet', rarity='Unique', mods=[])
+    BOTH = dict(mods=[], instant_only=False)
+
+    def statuses(self, item, selected, auto=True):
+        return [s[0] for s in main.plans(item, selected, auto)]
+
+    def test_auto_only_searches_instant_buyout_by_default(self):
+        self.assertEqual(self.statuses(self.RARE, []), ['securable', 'securable'])
+        # No silent fallback to in-person or offline sellers.
+        self.assertEqual(self.statuses(self.UNIQUE, []), ['securable'])
+
+    def test_setting_off_restores_in_person_and_offline_fallback(self):
+        self.assertEqual(self.statuses(self.RARE, self.BOTH), ['available', 'available'])
+        self.assertEqual(self.statuses(self.UNIQUE, self.BOTH), ['available', 'any'])
+
+    def test_manual_status(self):
+        for sent, used in (('securable', 'securable'), ('available', 'available'), ('any', 'any'), ('bogus', 'securable')):
+            self.assertEqual(self.statuses(self.RARE, dict(mods=['life'], status=sent), False), [used])
+        self.assertEqual(self.statuses(self.RARE, ['life'], False), ['securable'])
+
+    @patch('main.leagues', return_value=['Standard'])
+    @patch('main._ninja_overview', side_effect=ValueError('down'))
+    @patch('main.request', return_value={'result': []})
+    def test_rune_trade_fallback_follows_setting(self, req, *_):
+        item = dict(name='Iron Rune', base='Iron Rune', rarity='Currency', mods=[], socketable=True)
+        for selected, used in (([], 'securable'), (self.BOTH, 'available')):
+            with self.assertRaises(ValueError):
+                main.price(item, 'Standard', selected, auto=True)
+            self.assertEqual(req.call_args.args[1]['query']['status'], {'option': used})
+
+    def test_side_panel_saves_setting(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('label="Instant buyout only"', src)
+        self.assertIn('localStorage.setItem(instantOnlyKey,String(v))', src)
+        self.assertEqual(src.count('query("auto"'), src.count('instant_only:instantOnly()'))
+
+    def test_setting_is_independent_of_tier_default(self):
+        item = dict(self.RARE, mods=[dict(self.RARE['mods'][0], tier_min=85)])
+        for tier in (True, False):
+            for instant in (True, False):
+                steps = list(main.plans(item, dict(mods=[], tier_default=tier, instant_only=instant), True))
+                self.assertEqual(steps[0][1], {'life': 85 if tier else 72})
+                self.assertEqual({s[0] for s in steps}, {'securable' if instant else 'available'})
+
+
+class AutoRetryTests(_NoLiveItems):
+    LIFE = dict(label='+90 to maximum Life', id='life', roll=90, min=72)
+    SPEED = dict(label='30% increased Movement Speed', id='ms', roll=30, min=24)
+    ROLL = dict(label='50% increased Energy Shield', id='es', roll=50, min=48, variable=True, roll_lo=40, roll_hi=60)
+    ON = dict(mods=[], instant_only=False)
+    OFF = dict(mods=[], instant_only=False, auto_retry=False)
+
+    def item(self, rarity, *mods):
+        return dict(name='Grim Knot', base='Gold Ring', rarity=rarity, mods=list(mods))
+
+    def test_setting_off_stops_after_the_first_search(self):
+        for item in (self.item('Rare', self.LIFE, self.SPEED), self.item('Magic', self.LIFE),
+                     self.item('Unique', self.ROLL), self.item('Gem'), self.item('Normal')):
+            steps = list(main.plans(item, self.ON, True))
+            self.assertGreater(len(steps), 1)
+            self.assertEqual(list(main.plans(item, dict(self.ON, auto_retry=True), True)), steps)
+            self.assertEqual(list(main.plans(item, self.OFF, True)), steps[:1])
+
+    @patch('main.leagues', return_value=['Standard'])
+    @patch('main.request', return_value={'result': []})
+    def test_no_match_keeps_searched_filters_to_loosen(self, req, _):
+        item = self.item('Rare', self.LIFE, self.SPEED)
+        res = main.price(item, 'Standard', self.OFF, auto=True)
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual(res['bounds'], {'life': 72, 'ms': 24})
+        self.assertIn('after 1 search.', res['error'])
+        res = main.price(item, 'Standard', [], auto=True)
+        self.assertEqual(res['bounds'], {})
+        self.assertIn('after 2 searches.', res['error'])
+
+    def test_side_panel_saves_setting(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('label="Retry with fewer filters"', src)
+        self.assertIn('localStorage.setItem(autoRetryKey,String(v))', src)
+        self.assertEqual(src.count('query("auto"'), src.count('auto_retry:autoRetry()'))
+
+
 class ImplicitHeaderTests(unittest.TestCase):
     RING = '''Item Class: Rings
 Rarity: Rare
@@ -1177,6 +1709,156 @@ Item Level: 70
                           '+29% to Cold Resistance (implicit)\n')
         self.assertEqual(sorted((m['id'], m['roll']) for m in item['mods']),
                          [('explicit.stat_4220027924', 26), ('implicit.stat_4220027924', 29)])
+
+
+class RepeatedModTests(_NoLiveItems):
+    """A stat that appears on several affixes is one trade filter with the sum of its rolls."""
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [
+            {'id': 'explicit.phys', 'text': '#% increased Physical Damage'},
+            {'id': 'explicit.acc', 'text': '# to Accuracy Rating'},
+            {'id': 'explicit.adds', 'text': 'Adds # to # Physical Damage'},
+            {'id': 'explicit.life', 'text': '# to maximum Life'},
+            {'id': 'explicit.str', 'text': '# to Strength'},
+            {'id': 'explicit.fire', 'text': '#% to Fire Resistance'},
+            {'id': 'explicit.regen', 'text': '# Life Regeneration per second'},
+            {'id': 'explicit.pierce', 'text': 'Projectiles Pierce all Targets'},
+            {'id': 'explicit.every', 'text': 'Gain # Rage every # seconds'},
+        ]},
+        {'id': 'implicit', 'entries': [
+            {'id': 'implicit.life', 'text': '# to maximum Life'},
+            {'id': 'implicit.str', 'text': '# to Strength'},
+        ]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.phys', 'text': '#% increased Physical Damage'}]},
+    ]}
+    HYBRID = ('{ Prefix Modifier "Merciless" (Tier: 1) }\n173(170-179)% increased Physical Damage\n'
+              '{ Prefix Modifier "Dictator\'s" (Tier: 2) }\n78(75-79)% increased Physical Damage\n'
+              '+175(175-200) to Accuracy Rating\n')
+
+    def parse(self, mods, item_class='Crossbows', rarity='Rare', props=''):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(f'Item Class: {item_class}\nRarity: {rarity}\nTest Name\nTest Base\n--------\n'
+                              f'{props}Item Level: 80\n--------\n{mods}')
+
+    def mods(self, *args, **kw):
+        return {m['id']: m for m in self.parse(*args, **kw)['mods']}
+
+    def test_hybrid_is_one_row_with_the_sum(self):
+        item = self.parse(self.HYBRID)
+        self.assertEqual([m['id'] for m in item['mods']], ['explicit.phys', 'explicit.acc'])
+        phys, acc = item['mods']
+        self.assertEqual(phys['label'], '251% increased Physical Damage')
+        self.assertEqual((phys['roll'], phys['min'], phys['parts']), (251, 200, '173 + 78'))
+        self.assertEqual((phys['tier'], phys['tiers']), (1, [1, 2]))
+        self.assertEqual((acc['label'], acc['roll']), ('+175 to Accuracy Rating', 175))
+        self.assertNotIn('parts', acc)
+
+    def test_search_sends_the_sum_once(self):
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), ['explicit.phys'], False))
+        self.assertEqual(bounds['explicit.phys'], 200)
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), {'tier_default': False}, True))
+        self.assertEqual(bounds['explicit.phys'], 200)
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), {'mods': ['explicit.phys'], 'percent': 60}, False))
+        self.assertEqual(bounds['explicit.phys'], 150)
+
+    def test_range_mods_add_both_ends(self):
+        mod = self.mods('Adds 6 to 11 Physical Damage\nAdds 10 to 20 Physical Damage\n')['explicit.adds']
+        self.assertEqual(mod['label'], 'Adds 16 to 31 Physical Damage')
+        self.assertEqual((mod['lo'], mod['hi'], mod['roll']), (16, 31, 23.5))
+        self.assertEqual(mod['parts'], '6 to 11 + 10 to 20')
+        self.assertEqual(main.format_mod_bound(mod, main.range_query_min(16, 31, 80)),
+                         'Adds 16 to 31 Physical Damage · min 13 to 25 (avg ≥ 19)')
+
+    def test_three_sources_and_decimals(self):
+        mod = self.mods('1.1 Life Regeneration per second\n2.2 Life Regeneration per second\n'
+                        '3.3 Life Regeneration per second\n')['explicit.regen']
+        self.assertEqual((mod['label'], mod['roll'], mod['parts']),
+                         ('6.6 Life Regeneration per second', 6.6, '1.1 + 2.2 + 3.3'))
+
+    def test_fractured_and_normal_rolls_add_up_but_implicits_do_not(self):
+        mods = self.mods('+40 to maximum Life (implicit)\n--------\n+98 to maximum Life\n'
+                         '100% increased Physical Damage (fractured)\n50% increased Physical Damage\n')
+        self.assertEqual({k: m['roll'] for k, m in mods.items()},
+                         {'implicit.life': 40, 'explicit.life': 98, 'explicit.phys': 150})
+
+    def test_every_line_below_an_implicit_header_is_implicit(self):
+        mods = self.mods('{ Implicit Modifier }\n+40(30-50) to maximum Life\n+10(5-15) to Strength\n--------\n'
+                         '{ Suffix Modifier "of the Ox" (Tier: 5) }\n+20(18-22) to Strength\n')
+        self.assertEqual({k: m['roll'] for k, m in mods.items()},
+                         {'implicit.life': 40, 'implicit.str': 10, 'explicit.str': 20})
+
+    def test_lines_that_cannot_be_added_are_kept_once(self):
+        mods = self.mods('Projectiles Pierce all Targets\nProjectiles Pierce all Targets\n'
+                         'Gain 5 Rage every 3 seconds\nGain 4 Rage every 3 seconds\n')
+        self.assertIsNone(mods['explicit.pierce']['roll'])
+        self.assertEqual(mods['explicit.every']['label'], 'Gain 5 Rage every 3 seconds')
+        self.assertFalse(any('parts' in m for m in mods.values()))
+
+    def test_negative_line_is_not_added(self):
+        item = self.parse('+30% to Fire Resistance\n-10% to Fire Resistance\n', 'Rings')
+        self.assertEqual([m['roll'] for m in item['mods']], [30])
+        self.assertEqual(item['unmatched'], ['-10% to Fire Resistance'])
+
+    def test_pseudo_totals_count_every_source_once(self):
+        item = self.parse('+90 to maximum Life\n+40 to maximum Life\n+20 to Strength\n'
+                          '+30% to Fire Resistance\n+12% to Fire Resistance\n', 'Rings')
+        extras = {e['id']: e for e in item['extras']}
+        life = extras[main.PSEUDO_IDS['life']]
+        self.assertEqual(life['roll'], 90 + 40 + 2 * 20)
+        self.assertEqual(life['sources'], ['explicit.life', 'explicit.str'])
+        fire = extras[main.PSEUDO_IDS['ele_res']]
+        self.assertEqual((fire['roll'], fire['sources']), (42, ['explicit.fire']))
+
+    def test_weapon_dps_is_unchanged(self):
+        props = 'Physical Damage: 100-200\nAttacks per Second: 2.00\n--------\n'
+        dps = [next(e['roll'] for e in self.parse(mods, props=props)['extras'] if e['id'] == main.EQUIP_IDS['dps'])
+               for mods in (self.HYBRID, '{ Prefix Modifier "Merciless" (Tier: 1) }\n'
+                                         '251(170-279)% increased Physical Damage\n')]
+        self.assertEqual(dps[0], dps[1])
+
+    def test_unique_range_covers_all_sources(self):
+        mods = self.mods('{ Unique Modifier }\n56(50-70)% increased Physical Damage\n'
+                         '{ Unique Modifier }\n20% increased Physical Damage\n'
+                         '{ Unique Modifier }\nAdds 1 to 15(10-20) Physical Damage\n'
+                         '{ Unique Modifier }\nAdds 5(4-6) to 9(8-12) Physical Damage\n', rarity='Unique')
+        phys, adds = mods['explicit.phys'], mods['explicit.adds']
+        self.assertEqual((phys['roll'], phys['roll_lo'], phys['roll_hi']), (76, 70, 90))
+        self.assertEqual(phys['range_text'], '76 (70–90)')
+        self.assertEqual(adds['range_text'], '6 to 24 (5–7 to 18–32)')
+
+    def test_tier_minimum_is_the_sum_of_the_lower_ends(self):
+        item = self.parse(self.HYBRID)
+        self.assertEqual(item['mods'][0]['tier_min'], 170 + 75)
+        _, bounds, _, _ = next(main.plans(item, [], True))
+        self.assertEqual(bounds['explicit.phys'], 245)
+
+    def test_tier_minimum_never_drops_below_80_percent_of_the_sum(self):
+        mod = self.mods('{ Prefix Modifier "A" (Tier: 1) }\n+150(100-150) to maximum Life\n'
+                        '{ Prefix Modifier "B" (Tier: 1) }\n+50(20-50) to maximum Life\n')['explicit.life']
+        self.assertEqual(mod['tier_min'], 160)
+
+    def test_tier_minimum_of_range_mods(self):
+        mod = self.mods('{ Prefix Modifier "A" (Tier: 1) }\nAdds 6(5-7) to 11(10-12) Physical Damage\n'
+                        '{ Prefix Modifier "B" (Tier: 2) }\nAdds 10(9-12) to 20(18-22) Physical Damage\n')['explicit.adds']
+        self.assertEqual((mod['tier_range'], mod['tier_min']), ([14, 28], 21))
+
+    def test_pseudo_tier_minimum_includes_every_source(self):
+        item = self.parse('{ Prefix Modifier "A" (Tier: 1) }\n+90(85-99) to maximum Life\n'
+                          '{ Prefix Modifier "B" (Tier: 1) }\n+40(38-42) to maximum Life\n'
+                          '{ Suffix Modifier "C" (Tier: 1) }\n+20(19-22) to Strength\n', 'Rings')
+        life = next(e for e in item['extras'] if e['id'] == main.PSEUDO_IDS['life'])
+        self.assertEqual(life['tier_min'], 85 + 38 + 2 * 19)
+
+    def test_both_affixes_take_a_prefix_slot(self):
+        item = self.parse(self.HYBRID)
+        free = {e['id']: e['roll'] for e in item['extras'] if e['id'] in main.EMPTY_AFFIX_IDS.values()}
+        self.assertEqual(free, {main.EMPTY_AFFIX_IDS['prefix']: 1, main.EMPTY_AFFIX_IDS['suffix']: 3})
+
+    def test_reduced_and_increased_are_not_added(self):
+        mods = [dict(id='x', label=label, roll=roll, min=None, source_tier=None, **more) for label, roll, more in (
+            ('30% increased Charges', 30, {}), ('20% reduced Charges', 20, {'negated': True}))]
+        merged = main.merge_repeated_mods(mods)
+        self.assertEqual([(m['roll'], 'parts' in m) for m in merged], [(30, False)])
 
 
 class Shield400AndWaystoneDispatchTests(unittest.TestCase):
@@ -1511,6 +2193,26 @@ class Shield400AndWaystoneDispatchTests(unittest.TestCase):
                 self.assertIn('ExileDeck v', content)
                 self.assertIn('Invalid query', content)
 
+    def test_copy_last_error_sends_report_to_clipboard_tool(self):
+        report = {'error': 'Search · HTTP 400. Invalid query.', 'log_path': '/tmp/last_error_report.txt'}
+        with patch.object(main, 'last_error_report', report), \
+             patch('shutil.which', side_effect=lambda name: '/usr/bin/xsel' if name == 'xsel' else None), \
+             patch('main.subprocess.run') as run:
+            res = asyncio.run(main.Plugin().copy_last_error())
+        self.assertTrue(res['ok'])
+        self.assertTrue(res['copied'])
+        self.assertIn('Invalid query', res['text'])
+        self.assertEqual(run.call_args.args[0][0], 'xsel')
+        self.assertEqual(run.call_args.kwargs['input'], res['text'].encode('utf-8'))
+
+    def test_copy_last_error_returns_report_without_clipboard_tool(self):
+        with patch.object(main, 'last_error_report', {'error': 'Invalid query'}), \
+             patch('shutil.which', return_value=None):
+            res = asyncio.run(main.Plugin().copy_last_error())
+        self.assertTrue(res['ok'])
+        self.assertFalse(res['copied'])
+        self.assertIn('Invalid query', res['text'])
+
     def test_waystone_marks_uses_geometry_boxes_directly_without_ocr(self):
         import asyncio, types, sys
         drawn = []
@@ -1599,6 +2301,176 @@ class Shield400AndWaystoneDispatchTests(unittest.TestCase):
             main._KNOWN_UNIQUES_CACHE = [0.0, {}]
 
 
+class FlaskAndRelicTests(unittest.TestCase):
+    """Flasks, charms and relics; stat ids and wordings are taken from /data/stats and real listings."""
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [
+            {'id': 'explicit.amount', 'text': '#% increased Amount Recovered'},
+            {'id': 'explicit.instant', 'text': 'Instant Recovery'},
+            {'id': 'explicit.charges', 'text': '#% increased maximum Charges'},
+            {'id': 'explicit.per_use', 'text': '#% increased Charges per use'},
+            {'id': 'explicit.per_second', 'text': 'Gains # Charges per Second'},
+            {'id': 'explicit.life_used', 'text': 'Recover # Life when Used'},
+            {'id': 'explicit.duration_charm', 'text': '#% increased Duration (Charm)'},
+            {'id': 'explicit.duration_flask', 'text': '#% increased Duration (Flask)'},
+            {'id': 'explicit.movement', 'text': '#% increased Movement Speed'},
+            {'id': 'explicit.attr_req', 'text': '#% increased Attribute Requirements'},
+        ]},
+        {'id': 'implicit', 'entries': [
+            {'id': 'implicit.slow', 'text': 'Used when you are affected by a Slow'},
+        ]},
+        {'id': 'sanctum', 'entries': [
+            {'id': 'sanctum.movement', 'text': '#% increased Movement Speed'},
+            {'id': 'sanctum.honour_res', 'text': '#% to Honour Resistance'},
+            {'id': 'sanctum.all_res', 'text': '#% to All Resistances'},
+            {'id': 'sanctum.traps', 'text': 'Traps deal #% increased Damage'},
+            {'id': 'sanctum.dodge', 'text': '# metre to Dodge Roll distance'},
+        ]},
+    ]}
+    TYPES = {'Ultimate Life Flask', 'Life Flask', 'Ultimate Mana Flask', 'Silver Charm', 'Urn Relic', 'Gold Ring'}
+    LIFE_FLASK = (
+        'Item Class: Life Flasks\nRarity: Magic\nSeething Ultimate Life Flask of the Chemist\n--------\n'
+        'Recovers 460 Life over 3 Seconds\nConsumes 6 of 75 Charges on use\nCurrently has 75 Charges\n--------\n'
+        'Requires: Level 60\n--------\nItem Level: 83\n--------\n'
+        '{ Prefix Modifier "Seething" (Tier: 1) }\n50% reduced Amount Recovered\nInstant Recovery\n'
+        '{ Suffix Modifier "of the Chemist" (Tier: 1) }\n31(33-30)% reduced Charges per use\n--------\n'
+        'Right click to drink. Can only hold charges while in belt. Refill at Wells or by killing monsters.\n')
+    CHARM = (
+        'Item Class: Charms\nRarity: Magic\nSprouting Silver Charm of the Bountiful\n--------\n'
+        'Quality: +14% (augmented)\nLasts 3.40 (augmented) Seconds\n'
+        'Consumes 20 of 60 (augmented) Charges on use\nCurrently has 0 Charges\n'
+        'Your speed is unaffected by Slows\n--------\nRequires: Level 37\n--------\nItem Level: 80\n--------\n'
+        '{ Implicit Modifier }\nUsed when you are affected by a Slow \u2014 Unscalable Value\n--------\n'
+        '{ Prefix Modifier "Sprouting" (Tier: 5) \u2014 Charm, Life }\nRecover 106(96-130) Life when Used\n'
+        '{ Suffix Modifier "of the Bountiful" (Tier: 3) }\n51(47-54)% increased maximum Charges\n--------\n'
+        'Used automatically when condition is met. Can only hold charges while in belt. '
+        'Refill at Wells or by killing monsters.\n')
+    RELIC = (
+        'Item Class: Relics\nRarity: Magic\nSwift Urn Relic of Deserving\n--------\nItem Level: 80\n--------\n'
+        '{ Prefix Modifier "Swift" (Tier: 2) }\n6(5-6)% increased Movement Speed\n'
+        '{ Suffix Modifier "of Deserving" (Tier: 4) }\n+13(11-13)% to Honour Resistance\n--------\n'
+        'Place this item on the Relic Altar at the start of the Trial of the Sekhemas\n')
+
+    def setUp(self):
+        for target, kw in (('main.known_base_types', dict(return_value=self.TYPES)),
+                           ('main.known_unique_names', dict(return_value={})),
+                           ('main.load_stats', dict(wraps=main.load_stats)),
+                           ('main.leagues', dict(return_value=['Standard']))):
+            p = patch(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def parse(self, raw):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(raw)
+
+    def queries(self, raw, selected=None, auto=True):
+        # Plain item text: no affix headers and no roll ranges.
+        raw = re.sub(r'(?m)^\{.*\}\n|\(\d+-\d+\)', '', raw)
+        item = self.parse(raw)
+        sent = []
+        def request(url, body=None, ttl=300):
+            sent.append(body['query'])
+            return {'result': [], 'id': 'x', 'total': 0}
+        with patch('main.request', side_effect=request):
+            main.price(item, 'Standard', selected or [], auto=auto)
+        return sent
+
+    @staticmethod
+    def stat_values(query):
+        return {f['id']: f.get('value') for f in query['stats'][0]['filters']}
+
+    def test_trade_categories(self):
+        for item_class, category in (('Life Flasks', 'flask.life'), ('Mana Flasks', 'flask.mana'),
+                                     ('Charms', 'flask.charm'), ('Relics', 'sanctum.relic')):
+            with self.subTest(item_class):
+                item = self.parse(f'Item Class: {item_class}\nRarity: Magic\nUnknown Thing\n--------\nItem Level: 80\n')
+                self.assertEqual(item['category'], category)
+
+    def test_flask_mods_are_read_and_property_lines_ignored(self):
+        item = self.parse(self.LIFE_FLASK)
+        self.assertEqual([m['id'] for m in item['mods']],
+                         ['explicit.amount', 'explicit.instant', 'explicit.per_use'])
+        self.assertNotIn('unmatched', item)
+        self.assertEqual(item['base'], 'Ultimate Life Flask')
+        self.assertEqual(item['name'], 'Seething Ultimate Life Flask of the Chemist')
+
+    def test_flask_search_uses_base_and_all_mods(self):
+        q = self.queries(self.LIFE_FLASK)[0]
+        self.assertEqual(q['type'], 'Ultimate Life Flask')
+        self.assertEqual(self.stat_values(q), {
+            'explicit.amount': {'max': -40}, 'explicit.instant': None, 'explicit.per_use': {'max': -24}})
+
+    def test_flask_without_selected_mods_still_finds_only_flasks(self):
+        q = self.queries(self.LIFE_FLASK, {'mods': {}, 'match_base': True}, auto=False)[0]
+        self.assertEqual((q['type'], self.stat_values(q)), ('Ultimate Life Flask', {}))
+        q = self.queries(self.LIFE_FLASK, {'mods': {}, 'match_base': False}, auto=False)[0]
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'flask.life'})
+
+    def test_reduced_mod_keeps_custom_minimum(self):
+        q = self.queries(self.LIFE_FLASK, {'mods': {'explicit.per_use': 30}, 'match_base': False}, auto=False)[0]
+        self.assertEqual(self.stat_values(q), {'explicit.per_use': {'max': -30}})
+        self.assertNotIn('type', q)
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'flask.life'})
+
+    def test_charm_mods_and_trigger(self):
+        item = self.parse(self.CHARM)
+        self.assertEqual([m['id'] for m in item['mods']],
+                         ['implicit.slow', 'explicit.life_used', 'explicit.charges'])
+        self.assertNotIn('unmatched', item)
+        q = self.queries(self.CHARM)[0]
+        self.assertEqual(q['type'], 'Silver Charm')
+        self.assertEqual(self.stat_values(q), {'explicit.life_used': {'min': 84}, 'explicit.charges': {'min': 40}})
+
+    def test_duration_uses_the_stat_of_the_item_class(self):
+        for item_class, ident in (('Charms', 'explicit.duration_charm'), ('Mana Flasks', 'explicit.duration_flask')):
+            with self.subTest(item_class):
+                item = self.parse(f'Item Class: {item_class}\nRarity: Magic\nX\n--------\n40% increased Duration\n')
+                self.assertEqual([m['id'] for m in item['mods']], [ident])
+
+    def test_fractional_charges_per_second(self):
+        item = self.parse('Item Class: Mana Flasks\nRarity: Magic\nUltimate Mana Flask of the Sylvan\n--------\n'
+                          'Gains 0.25 Charges per Second\n')
+        self.assertEqual([(m['id'], m['min']) for m in item['mods']], [('explicit.per_second', 0.2)])
+
+    def test_relic_mods_use_the_sanctum_stats(self):
+        q = self.queries(self.RELIC)[0]
+        self.assertEqual(q['type'], 'Urn Relic')
+        self.assertEqual(self.stat_values(q), {'sanctum.movement': {'min': 4}, 'sanctum.honour_res': {'min': 10}})
+
+    def test_relic_wordings_that_differ_from_the_trade_site(self):
+        item = self.parse('Item Class: Relics\nRarity: Magic\nLimber Urn Relic of Eluding\n--------\n'
+                          'Traps deal 10(10-8)% reduced Damage\n+0.6(0.5-0.7) metres to Dodge Roll distance\n')
+        self.assertEqual([(m['id'], m['min'], m.get('negated', False)) for m in item['mods']],
+                         [('sanctum.traps', 8, True), ('sanctum.dodge', 0.48, False)])
+
+    def test_relic_resistance_is_not_a_gear_pseudo_total(self):
+        item = self.parse('Item Class: Relics\nRarity: Magic\nUrn Relic\n--------\n+5% to All Resistances\n')
+        self.assertEqual([m['id'] for m in item['mods']], ['sanctum.all_res'])
+        self.assertNotIn('extras', item)
+
+    def test_gear_does_not_use_sanctum_or_negated_stats(self):
+        item = self.parse('Item Class: Boots\nRarity: Rare\nA B\nC\n--------\n30% increased Movement Speed\n'
+                          '+10% to Honour Resistance\n20% reduced Attribute Requirements\n')
+        self.assertEqual([m['id'] for m in item['mods']], ['explicit.movement'])
+
+    def test_unknown_magic_base_falls_back_to_the_category(self):
+        q = self.queries(self.RELIC.replace('Urn Relic', 'New Relic'))[0]
+        self.assertNotIn('type', q)
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'sanctum.relic'})
+
+    def test_search_stops_when_nothing_identifies_the_item(self):
+        gem = dict(main.parse('Item Class: Skill Gems\nRarity: Gem\nNo Such Gem\n--------\nLevel: 20\n'))
+        unknown = self.parse('Item Class: New Things\nRarity: Magic\nOdd Thing of Power\n--------\nItem Level: 80\n')
+        unique = self.parse('Item Class: Rings\nRarity: Unique\nNo Such Unique\nGold Ring\n--------\nItem Level: 80\n')
+        with patch('main.known_unique_names', return_value={'andvarius': 'Andvarius'}):
+            for item in (gem, unknown, unique):
+                with self.subTest(item['name']), patch('main.request') as req:
+                    with self.assertRaisesRegex(ValueError, 'not in the trade item list'):
+                        main.trade_rows(item, 'Standard', 'available', {})
+                    self.assertFalse([c for c in req.call_args_list if 'search' in c.args[0]])
+
+
 class ConfigurableRuneHotkeyTests(unittest.TestCase):
     def setUp(self):
         self.saved = (main.active_hotkey, main.active_rune_hotkey)
@@ -1641,3 +2513,315 @@ class ConfigurableRuneHotkeyTests(unittest.TestCase):
         self.assertIn('void setRuneHotkeyBackend(rk)', src)
         self.assertIn('if(rk===hotkey)', src)
         self.assertIn('if(hk===runeHotkey)', src)
+
+
+class ChatCommandTests(unittest.TestCase):
+    # US layout: '/' is unshifted, '_' is Shift + '-'.
+    CODES = {0xff0d: 36, 0xffe1: 50, 0xffe3: 37, 0xffe9: 64, 0xffc2: 71, 0xffc4: 73, 0xffc6: 75, 0xffc7: 76, ord('_'): 20, ord('/'): 61}
+
+    def setUp(self):
+        self.saved = (main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys)
+        main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys = 'F9', 'F10', {}
+
+    def tearDown(self):
+        main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys = self.saved
+
+    def screen(self, held=(), focus=True):
+        """A Hotkey on a fake X display: records injected keys and reports the held ones."""
+        import ctypes
+        codes = {**self.CODES, **{ord(ch): 100 + i for i, ch in enumerate('abcdefghijklmnopqrstuvwxyz')}}
+        screen = object.__new__(main.Hotkey)
+        screen.c, screen.d = ctypes, 1
+        screen.sent, screen.held = [], set(held)
+
+        def keymap(d, buf):
+            for i in range(32):
+                buf[i] = 0
+            for k in screen.held:
+                buf[k // 8] |= 1 << (k % 8)
+
+        def level_sym(d, code, group, level):
+            if code == 20:
+                return ord('_') if level else ord('-')
+            return 0 if level else next((s for s, k in codes.items() if k == code), 0)
+
+        screen.x = types.SimpleNamespace(
+            XKeysymToKeycode=lambda d, sym: codes.get(sym, 0), XkbKeycodeToKeysym=level_sym,
+            XQueryKeymap=keymap, XFlush=lambda d: None)
+        screen.xt = types.SimpleNamespace(XTestFakeKeyEvent=lambda d, k, down, t: screen.sent.append((k, down)))
+        screen.focused = focus if callable(focus) else lambda: focus
+        screen.bound_name = screen.bound_rune = ''
+        screen.bound_chat = None
+        screen.keys, screen.rune_key = [0, 0, 0, 0], 0
+        screen.down = screen.rune_down = False
+        screen.sync_key()
+        return screen
+
+    def send(self, screen, command):
+        with patch('main.time.sleep'):
+            return screen.send_chat(command, 73)
+
+    def test_all_commands_are_off_by_default(self):
+        self.assertEqual(asyncio.run(main.Plugin().set_chat_hotkeys({})), {})
+        self.assertIsNone(self.screen(held=[73]).poll())
+
+    def test_set_chat_hotkeys_keeps_only_known_commands_and_free_keys(self):
+        p = main.Plugin()
+        got = asyncio.run(p.set_chat_hotkeys({
+            '/hideout': 'F7', '/exit': 'F7', '/leave': 'F9', '/guild': 'F10', '/remaining': 'F4', 'hello': 'F8'}))
+        self.assertEqual(got, {'/hideout': 'F7'})
+        for bad in (None, [], 'F7', {'/hideout': None}, {'/hideout': ['F7']}):
+            self.assertEqual(asyncio.run(p.set_chat_hotkeys(bad)), {})
+
+    def test_f5_is_available_for_chat_commands(self):
+        self.assertEqual(asyncio.run(main.Plugin().set_chat_hotkeys({'/hideout': 'F5'})), {'/hideout': 'F5'})
+        screen = self.screen()
+        screen.held = {71}
+        self.assertEqual(screen.poll(), '/hideout')
+
+    def test_other_hotkeys_cannot_take_a_chat_key(self):
+        p = main.Plugin()
+        asyncio.run(p.set_chat_hotkeys({'/hideout': 'F7'}))
+        self.assertEqual(asyncio.run(p.set_hotkey('F7')), 'F9')
+        self.assertEqual(asyncio.run(p.set_rune_hotkey('F7')), 'F10')
+
+    def test_one_press_reports_one_command(self):
+        main.active_chat_hotkeys = {'/hideout': 'F7'}
+        screen = self.screen()
+        self.assertIsNone(screen.poll())
+        screen.held = {73}
+        self.assertEqual(screen.poll(), '/hideout')
+        self.assertIsNone(screen.poll())
+        screen.held = set()
+        self.assertIsNone(screen.poll())
+        screen.held = {73}
+        screen.sync_edges()
+        self.assertIsNone(screen.poll())
+
+    def test_types_enter_command_enter(self):
+        screen = self.screen()
+        self.assertTrue(self.send(screen, '/exit'))
+        keys = [36, 61, 104, 123, 108, 119, 36]
+        self.assertEqual(screen.sent, [(k, down) for k in keys for down in (1, 0)])
+
+    def test_enter_is_held_across_a_frame_and_waits_for_the_text(self):
+        screen = self.screen()
+        with patch('main.time.sleep', side_effect=lambda s: screen.sent.append(('sleep', s))):
+            self.assertTrue(screen.send_chat('/exit', 73))
+        frame = 1 / 30
+        for at in [i for i, event in enumerate(screen.sent) if event == (36, 1)]:
+            self.assertEqual(screen.sent[at + 1][0], 'sleep')
+            self.assertGreater(screen.sent[at + 1][1], frame)
+        last = max(i for i, event in enumerate(screen.sent) if event == (36, 1))
+        pause = 0
+        while screen.sent[last - 1][0] == 'sleep':
+            last -= 1
+            pause += screen.sent[last][1]
+        self.assertGreater(pause, 2 * frame)
+        self.assertEqual(screen.sent.count((36, 1)), 2)
+
+    def test_shift_is_held_only_for_characters_that_need_it(self):
+        screen = self.screen()
+        self.assertTrue(self.send(screen, '/reset_xp'))
+        at = screen.sent.index((50, 1))
+        self.assertEqual(screen.sent[at:at + 4], [(50, 1), (20, 1), (20, 0), (50, 0)])
+        self.assertEqual(screen.sent.count((50, 1)), 1)
+
+    def test_sends_nothing_when_text_could_be_garbled_or_misdirected(self):
+        for held in (50, 37, 64):
+            screen = self.screen(held=[held])
+            self.assertFalse(self.send(screen, '/hideout'))
+            self.assertEqual(screen.sent, [])
+        unfocused = self.screen(focus=False)
+        self.assertFalse(self.send(unfocused, '/hideout'))
+        self.assertEqual(unfocused.sent, [])
+        screen = self.screen()
+        self.assertFalse(self.send(screen, 'hello'))
+        screen.x.XKeysymToKeycode = lambda d, sym: 0 if sym == ord('/') else 36
+        self.assertFalse(self.send(screen, '/hideout'))
+        self.assertEqual(screen.sent, [])
+
+    def test_stops_typing_when_focus_is_lost(self):
+        left = [True, True, True]
+        screen = self.screen(focus=lambda: bool(left and left.pop()))
+        self.assertFalse(self.send(screen, '/hideout'))
+        self.assertEqual(screen.sent.count((36, 1)), 1)
+        self.assertEqual(len(screen.sent) % 2, 0)
+
+    def test_blocked_by_open_modal_or_running_check_but_not_by_a_panel(self):
+        p = main.Plugin()
+        self.assertTrue(main.chat_allowed(p, True))
+        self.assertFalse(main.chat_allowed(p, False))
+        p.panel = object()
+        self.assertTrue(main.chat_allowed(p, True))
+        p.modal_open = True
+        self.assertFalse(main.chat_allowed(p, True))
+        p.modal_open = False
+        p.begin_busy()
+        self.assertFalse(main.chat_allowed(p, True))
+
+    def test_side_panel_lists_the_same_commands(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        for command in main.CHAT_COMMANDS:
+            self.assertIn(f'["{command}",', src)
+        for key in main.CHAT_HOTKEYS:
+            self.assertRegex(src, rf'CHAT_HOTKEY_OPTIONS=.*"{key}"')
+        self.assertIn('void setChatHotkeysBackend(', src)
+SEARCH_LIMITS = [(5, 10, 60), (15, 60, 300), (30, 300, 1800), (300, 21600, 3600)]
+FETCH_LIMITS = [(12, 4, 10), (16, 12, 300), (50, 300, 300), (1000, 21600, 1800)]
+
+
+class _TradeServer:
+    """Offline stand-in for the trade site: counts requests and locks like its headers announce."""
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+        self.hits = {'search': [], 'fetch': []}
+        self.sent = {'search': 0, 'fetch': 0}
+        self.locks = 0
+        self.limits = {'search': SEARCH_LIMITS, 'fetch': FETCH_LIMITS}
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def others(self, count, ago=0, kind='search'):
+        self.hits[kind] += [self.now - ago] * count
+
+    def open(self, req, timeout=0, context=None):
+        kind = 'search' if '/search/' in req.full_url else 'fetch'
+        self.sent[kind] += 1
+        self.hits[kind].append(self.now)
+        counts = [sum(self.now - t < period for t in self.hits[kind]) for _, period, _ in self.limits[kind]]
+        broken = [lock for (most, _, lock), n in zip(self.limits[kind], counts) if n > most]
+        headers = {
+            'X-Rate-Limit-Policy': f'trade-{kind}-request-limit',
+            'X-Rate-Limit-Ip': ','.join('%d:%d:%d' % rule for rule in self.limits[kind]),
+            'X-Rate-Limit-Ip-State': ','.join(f'{n}:{rule[1]}:0' for rule, n in zip(self.limits[kind], counts)),
+        }
+        if broken:
+            self.locks += 1
+            raise main.HTTPError(req.full_url, 429, 'slow down', {**headers, 'Retry-After': str(max(broken))}, None)
+        response = types.SimpleNamespace(status=200, headers=headers,
+                                         read=lambda: main.json.dumps({'id': 'q', 'result': ['a']}).encode())
+        return contextlib.nullcontext(response)
+
+
+class TradeRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.server = _TradeServer()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for p in (patch.dict(os.environ, {'DECKY_PLUGIN_RUNTIME_DIR': folder.name}),
+                  patch('main.urlopen', self.server.open),
+                  patch('main.time.time', lambda: self.server.now),
+                  patch('main.time.monotonic', lambda: self.server.now),
+                  patch('main.time.sleep', self.server.sleep)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.forget()
+        self.addCleanup(self.forget)
+        self.query = 0
+
+    def forget(self):
+        """What a plugin restart does to the module state."""
+        main.cache.clear()
+        main.wait_until.clear()
+        main.trade_hits.clear()
+        main.trade_rules.clear()
+        main._rate_state_loaded = False
+
+    def scan(self):
+        self.query += 1
+        main.request(main.TRADE + 'search/poe2/L', {'query': self.query})
+        main.request(main.TRADE + f'fetch/{self.query}')
+
+    def scans(self, count, gap):
+        """Scan at a steady pace and return the messages of the refused ones."""
+        refused = []
+        for _ in range(count):
+            try:
+                self.scan()
+            except ValueError as e:
+                refused.append(str(e))
+            self.server.now += gap
+        return refused
+
+    def test_steady_scans_never_trigger_a_lock(self):
+        for gap in (3, 20):
+            with self.subTest(gap=gap):
+                self.forget()
+                self.server.now += 30000
+                self.scans(400, gap)
+                self.assertEqual(self.server.locks, 0)
+
+    def test_requests_of_other_devices_count(self):
+        self.server.others(25, ago=100)
+        self.assertTrue(self.scans(40, 15))
+        self.assertEqual(self.server.locks, 0)
+
+    def test_count_survives_a_restart(self):
+        self.scans(24, 6)
+        self.forget()
+        self.scans(60, 6)
+        self.assertEqual(self.server.locks, 0)
+
+    def test_paid_search_still_loads_its_listings(self):
+        self.server.others(13, ago=20)
+        self.scan()
+        self.assertEqual(self.server.sent, {'search': 1, 'fetch': 1})
+
+    def test_changed_limits_are_followed(self):
+        self.server.limits['search'] = [(3, 10, 60), (8, 300, 1800)]
+        self.scans(100, 11)
+        self.assertEqual(self.server.locks, 0)
+
+    def test_server_count_corrects_a_count_that_is_too_high(self):
+        main._rate_state_loaded = True
+        main.trade_hits[('Search', 21600)] = [[self.server.now - 400, 0]] * 250
+        self.scan()
+        self.assertEqual(len(main.trade_hits[('Search', 21600)]), 1)
+
+    def test_unknown_requests_never_block_longer_than_the_lock_itself(self):
+        # 298 foreign requests of unknown age fill the 6 hour window.
+        self.server.others(298, ago=20000)
+        self.scan()
+        self.assertEqual(len(self.scans(1, 0)), 1)
+        self.server.now += 3601
+        self.scan()
+        self.assertEqual(self.server.locks, 0)
+
+    def test_own_pause_is_named_with_its_real_length(self):
+        self.scans(14, 4)
+        sent = self.server.sent['search']
+        message = self.scans(1, 0)[0]
+        self.assertRegex(message, r'^ExileDeck pause · .*Retry in \d+s\.$')
+        self.assertNotIn('lock', message.lower())
+        self.assertEqual(self.server.sent['search'], sent)
+
+    def test_lock_of_the_trade_site_is_named_with_its_end(self):
+        self.server.others(30, ago=100)
+        message = self.scans(2, 0)
+        for text in message:
+            self.assertRegex(text, r'^Trade site lock · .*Retry in 30 min \(\d\d:\d\d\)')
+        self.assertIn('HTTP 429', message[0])
+        self.assertEqual(self.server.sent['search'], 1)
+
+    def test_lock_survives_a_restart(self):
+        self.server.others(30, ago=100)
+        self.scans(1, 0)
+        self.forget()
+        self.assertIn('Trade site lock', self.scans(1, 0)[0])
+        self.assertEqual(self.server.sent['search'], 1)
+
+    def test_broken_state_file_is_ignored(self):
+        for text in ('{', '[]', '{"hits": 5}', '{"hits": {"Search|x": [1]}}', '{"hits": {"Search|300": ["a", [1]]}}'):
+            with self.subTest(text=text):
+                self.forget()
+                with open(main._rate_file(), 'w', encoding='utf-8') as f:
+                    f.write(text)
+                self.server.now += 30000
+                self.scan()
+
+    def test_wait_text(self):
+        for seconds, text in ((0.2, '1s'), (59, '59s'), (89, '89s'), (90, '2 min ('), (1800, '30 min (')):
+            self.assertTrue(main.wait_text(seconds).startswith(text), (seconds, main.wait_text(seconds)))

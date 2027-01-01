@@ -1,4 +1,5 @@
 import math
+import shutil
 import socket
 import ssl
 import subprocess
@@ -130,9 +131,15 @@ def curl_fallback(req, label, issue):
     return code, payload, headers
 
 
-# Persistent rate-limit state so plugin reloads never forget GGG cooldowns.
-search_times = []
-rate_windows = {}  # policy -> {'until': monotonic_ts}
+# Trade limits per IP: (requests, window seconds, lock seconds when exceeded), read from GGG's headers on
+# 2027-01-01. GGG changes them without notice, so every response replaces these starting values.
+TRADE_RULES = {
+    'Search': [(5, 10, 60), (15, 60, 300), (30, 300, 1800), (300, 21600, 3600)],
+    'Listings': [(12, 4, 10), (16, 12, 300), (50, 300, 300), (1000, 21600, 1800)],
+}
+trade_rules = {}  # label -> rules from the latest response
+trade_hits = {}  # (label, window) -> [[timestamp, sent by us], ...], oldest first
+_rate_state_loaded = False
 
 
 def _runtime_dir():
@@ -149,13 +156,10 @@ def _rate_file():
 
 
 def _save_rate_state():
-    now_wall = time.time()
-    now_mono = time.monotonic()
-    data = {}
-    for k, ts in wait_until.items():
-        rem = ts - now_mono
-        if rem > 1:
-            data[k] = now_wall + rem
+    """Keep locks and request counts on disk, so a plugin restart does not forget them."""
+    now = time.time()
+    data = {host: until for host, until in wait_until.items() if until > now}
+    data['hits'] = {f'{label}|{period}': hits for (label, period), hits in trade_hits.items()}
     try:
         with open(_rate_file(), 'w', encoding='utf-8') as f:
             json.dump(data, f)
@@ -164,53 +168,96 @@ def _save_rate_state():
 
 
 def _load_rate_state():
-    if wait_until:
+    global _rate_state_loaded
+    if _rate_state_loaded:
         return
+    _rate_state_loaded = True
     try:
         with open(_rate_file(), 'r', encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError):
         return
-    now_wall = time.time()
-    now_mono = time.monotonic()
-    if isinstance(data, dict):
-        for k, wall_ts in data.items():
-            if isinstance(wall_ts, (int, float)) and wall_ts > now_wall:
-                wait_until[k] = now_mono + (wall_ts - now_wall)
+    if not isinstance(data, dict):
+        return
+    now = time.time()
+    for host, until in data.items():
+        if isinstance(until, (int, float)) and now < until < now + 21600:
+            wait_until[host] = until
+    saved = data.get('hits')
+    for key, hits in (saved.items() if isinstance(saved, dict) else ()):
+        label, _, period = key.partition('|')
+        if label in TRADE_RULES and period.isdigit() and isinstance(hits, list):
+            trade_hits[(label, int(period))] = [
+                h for h in hits if isinstance(h, list) and len(h) == 2 and isinstance(h[0], (int, float))]
+
+
+def wait_text(seconds):
+    """'45s', or from 90 seconds on '30 min (18:51)' with the local time it ends."""
+    if seconds < 90:
+        return f"{max(1, math.ceil(seconds))}s"
+    return f"{math.ceil(seconds / 60)} min ({time.strftime('%H:%M', time.localtime(time.time() + seconds))})"
+
+
+def _recent_hits(label, period):
+    """Requests still inside the window, with one second of margin for the trip to the server."""
+    now = time.time()
+    hits = trade_hits.setdefault((label, period), [])
+    hits[:] = [[min(t, now), own] for t, own in hits if now - t < period + 1]
+    return hits
+
+
+def trade_delay(label):
+    """Seconds until the next request fits into every window. The last free request stays unused."""
+    now = time.time()
+    delay = 0.0
+    for most, period, lock_seconds in trade_rules.get(label) or TRADE_RULES[label]:
+        hits = _recent_hits(label, period)
+        room = max(1, most - 1)
+        if len(hits) < room:
+            continue
+        wait = hits[-room][0] + period + 1 - now
+        ours = [t for t, own in hits if own]
+        if len(ours) < len(hits):
+            # The age of requests from other devices is unknown: never wait longer for them than a lock would take.
+            wait = min(wait, hits[-1][0] + lock_seconds + 1 - now)
+            if len(ours) >= room:
+                wait = max(wait, ours[-room] + period + 1 - now)
+        delay = max(delay, wait)
+    return delay
+
+
+def pace_trade(label):
+    """Wait briefly, or refuse the request, before it would exceed a trade limit."""
+    delay = trade_delay(label)
+    if delay > 2.5:
+        raise ValueError(f"ExileDeck pause · Trade limit almost reached. Retry in {wait_text(delay)}.")
+    if delay > 0:
+        time.sleep(delay)
+    for _, period, _ in trade_rules.get(label) or TRADE_RULES[label]:
+        _recent_hits(label, period).append([time.time(), 1])
 
 
 def update_ggg_limits(label, headers):
-    """Respect GGG's live X-Rate-Limit-Ip and X-Rate-Limit-Ip-State headers to avoid 600s penalties."""
-    if not headers:
-        return
+    """Take over GGG's current limits and its request count, which includes other devices on this IP."""
     norm = {k.lower(): v for k, v in headers.items()}
-    limits_hdr = norm.get('x-rate-limit-ip', '')
-    state_hdr = norm.get('x-rate-limit-ip-state', '')
-    if not limits_hdr or not state_hdr:
+    rules, counts = [], []
+    try:
+        for rule, state in zip(norm.get('x-rate-limit-ip', '').split(','), norm.get('x-rate-limit-ip-state', '').split(',')):
+            most, period, lock_seconds = (int(x) for x in rule.split(':'))
+            count, _, active = (int(x) for x in state.split(':'))
+            rules.append((most, period, lock_seconds))
+            counts.append(count)
+            if active > 0:
+                wait_until['Trade'] = max(wait_until.get('Trade', 0), time.time() + active + 1)
+    except ValueError:
         return
-    now = time.monotonic()
-    policy = norm.get('x-rate-limit-policy') or label
-    max_wait = 0.0
-    for lim_part, st_part in zip(limits_hdr.split(','), state_hdr.split(',')):
-        try:
-            max_hits, period, penalty = [int(x) for x in lim_part.strip().split(':')]
-            cur_hits, st_period, active_pen = [int(x) for x in st_part.strip().split(':')]
-        except ValueError:
-            continue
-        if active_pen > 0:
-            max_wait = max(max_wait, active_pen + 1.0)
-        elif cur_hits >= max_hits:
-            # Bucket is full: wait out the window so we NEVER trigger GGG's 600s penalty!
-            max_wait = max(max_wait, min(period, 60) + 1.0)
-        elif max_hits >= 4 and cur_hits >= max_hits - 1:
-            # 1 hit left before penalty: add a small safety buffer.
-            max_wait = max(max_wait, min(period / max(1, max_hits), 3.0))
-    if max_wait > 0:
-        prev = rate_windows.get(policy, 0.0)
-        rate_windows[policy] = max(prev, now + max_wait)
-        if max_wait >= 5:
-            wait_until['Trade'] = max(wait_until.get('Trade', 0.0), now + max_wait)
-            _save_rate_state()
+    trade_rules[label] = rules
+    for (_, period, _), count in zip(rules, counts):
+        hits = _recent_hits(label, period)
+        if count < len(hits):
+            del hits[:len(hits) - count]
+        else:
+            hits += [[time.time(), 0] for _ in range(count - len(hits))]
 
 
 def _disk_cache_path(label, url):
@@ -247,19 +294,6 @@ def _write_disk_cache(label, url, data):
             json.dump(data, f)
     except OSError:
         pass
-
-
-def pace_search():
-    now = time.monotonic()
-    search_times[:] = [t for t in search_times if now-t < 21601]
-    # Stay safely under GGG's anonymous Search buckets (5/10s, 12/60s, 25/300s).
-    delay = max([0] + [search_times[-n]+window+.25-now for n,window in
-                       ((4,10),(12,60),(25,300),(500,21600)) if len(search_times)>=n])
-    if delay>2.5:
-        raise ValueError(f"Trade · Rate-limit guard active. Retry in {int(delay)+1}s.")
-    if delay>0:
-        time.sleep(delay)
-    search_times.append(time.monotonic())
 
 
 _PLUGIN_VER = None
@@ -344,17 +378,13 @@ def request(url, body=None, ttl=300):
         if disk_hit is not None:
             cache[key] = (now + ttl, disk_hit)
             return disk_hit
-    remaining = wait_until.get(host, 0) - now
+    site = 'Trade site' if host == 'Trade' else host
+    remaining = wait_until.get(host, 0) - time.time()
     if remaining > 0:
-        raise ValueError(f"{host} · Rate limit. Retry in {int(remaining)+1}s.")
-    if host == 'Trade':
-        pol_wait = max((ts - now for ts in rate_windows.values()), default=0.0)
-        if pol_wait > 2.5:
-            raise ValueError(f"Trade · Cooling down to avoid 600s limit. Retry in {int(pol_wait)+1}s.")
-        if pol_wait > 0:
-            time.sleep(pol_wait)
+        raise ValueError(f"{site} lock · Too many requests. Retry in {wait_text(remaining)}.")
+    if label in TRADE_RULES:
+        pace_trade(label)
     if label=="Search":
-        pace_search()
         if body is not None:
             _last_http_diag['url'] = url
             _last_http_diag['query_json'] = json.dumps(body, ensure_ascii=False)[:1600]
@@ -376,16 +406,17 @@ def request(url, body=None, ttl=300):
         e.close()
     except (URLError, OSError, HTTPException) as e:
         code, payload, headers = curl_fallback(req, label, network_error(e))
-    if host == 'Trade':
+    if label in TRADE_RULES:
         update_ggg_limits(label, headers)
+        _save_rate_state()
     if code == 429:
         _last_http_diag['http_status'] = 429
         _last_http_diag['api_body'] = payload.decode('utf-8', 'replace')[:1200] if payload else ''
         retry = next((v for k, v in headers.items() if k.lower() == 'retry-after'), '60')
         delay = max(1,int(retry)) if str(retry).isdigit() else 60
-        wait_until[host] = time.monotonic() + delay
+        wait_until[host] = time.time() + delay
         _save_rate_state()
-        raise ValueError(f"{label} · HTTP 429. Retry in {delay}s.")
+        raise ValueError(f"{site} lock · HTTP 429 on {label}, too many requests. Retry in {wait_text(delay)}.")
     if code != 200:
         _last_http_diag['http_status'] = code
         _last_http_diag['api_body'] = payload.decode('utf-8', 'replace')[:1200] if payload else ''
@@ -527,6 +558,13 @@ HOTKEYS = {
 }
 active_hotkey = 'F9'
 active_rune_hotkey = 'F10'
+CHAT_HOTKEYS = {'F5': 0xffc2, **HOTKEYS}
+# GGG's macro rules allow one fixed action per manual key press; a single chat command counts as one.
+# https://www.pathofexile.com/developer/docs/index#policy
+CHAT_COMMANDS = ('/hideout', '/exit', '/leave', '/guild', '/remaining', '/reset_xp')
+CHAT_SETTLE_SECONDS = .08  # after opening the chat and again before sending
+CHAT_ENTER_HOLD = .05  # longer than one frame at 30 fps, so the game cannot miss Enter
+active_chat_hotkeys = {}  # command -> key; empty means all commands are off
 NO_ITEM_COPIED = (
     'No item copied. If your stash or a shop (Ange) is open, the game sends the copy to its search box. '
     'Close it and check the item from your inventory.')
@@ -708,7 +746,7 @@ def capture_frame(display_name=None):
 
 
 class Hotkey:
-    """Observe configured item (F9) and Runeshape (F10) hotkeys on one XWayland display."""
+    """Observe configured item (F9), Runeshape (F10) and chat command hotkeys on one XWayland display."""
     def __init__(self, name):
         import ctypes as c
         self.name = name
@@ -719,7 +757,7 @@ class Hotkey:
         for lib,fn,ret,args in [
             (x,'XOpenDisplay',p,[c.c_char_p]),(x,'XCloseDisplay',i,[p]),
             (x,'XConnectionNumber',i,[p]),
-            (x,'XKeysymToKeycode',c.c_ubyte,[p,u]),(x,'XQueryKeymap',i,[p,p]),
+            (x,'XKeysymToKeycode',c.c_ubyte,[p,u]),(x,'XkbKeycodeToKeysym',u,[p,c.c_ubyte,c.c_uint,c.c_uint]),(x,'XQueryKeymap',i,[p,p]),
             (x,'XGetInputFocus',i,[p,p,p]),(x,'XFetchName',i,[p,u,p]),
             (x,'XFree',i,[p]),(x,'XFlush',i,[p]),
             (x,'XDefaultScreen',i,[p]),(x,'XDisplayWidth',i,[p,i]),(x,'XDisplayHeight',i,[p,i]),
@@ -733,6 +771,7 @@ class Hotkey:
             raise OSError("No X display")
         self.bound_name=''
         self.bound_rune=''
+        self.bound_chat=None
         self.keys=[0,0,0,0]
         self.rune_key=0
         self.down=False
@@ -750,6 +789,11 @@ class Hotkey:
             self.rune_key=self.x.XKeysymToKeycode(self.d,sym) if sym else 0
             self.bound_rune=active_rune_hotkey
             self.rune_down=False
+        if self.bound_chat!=active_chat_hotkeys:
+            self.bound_chat=dict(active_chat_hotkeys)
+            codes={cmd:self.x.XKeysymToKeycode(self.d,CHAT_HOTKEYS[key]) for cmd,key in self.bound_chat.items()}
+            self.chat_keys={cmd:code for cmd,code in codes.items() if code}
+            self.chat_down=set()
 
     def focused(self):
         c=self.c
@@ -774,10 +818,15 @@ class Hotkey:
         rdown=held(self.rune_key)
         redge=rdown and not self.rune_down
         self.rune_down=rdown
+        chat_down={cmd for cmd,code in self.chat_keys.items() if held(code)}
+        chat_edge=chat_down-self.chat_down
+        self.chat_down=chat_down
         if edge and all(self.keys) and not any(map(held,self.keys[1:])):
             return 'item'
         if redge and self.rune_key and self.rune_key!=self.keys[0] and not any(map(held,self.keys[1:])):
             return 'rune'
+        if chat_edge and not any(map(held,self.keys[1:])):
+            return next(cmd for cmd in CHAT_COMMANDS if cmd in chat_edge)
         return None
 
     def sync_edges(self):
@@ -789,6 +838,65 @@ class Hotkey:
             return bool(k and (buf[k//8] & (1<<(k%8))))
         self.down=held(self.keys[0])
         self.rune_down=held(self.rune_key)
+        self.chat_down={cmd for cmd,code in self.chat_keys.items() if held(code)}
+
+    def chat_strokes(self, text):
+        """(keycode, needs Shift) per character in the active layout, or None if one cannot be typed."""
+        strokes=[]
+        for ch in text:
+            code=self.x.XKeysymToKeycode(self.d,ord(ch))
+            level=next((n for n in (0,1) if code and self.x.XkbKeycodeToKeysym(self.d,code,0,n)==ord(ch)),None)
+            if level is None:
+                return None
+            strokes.append((code,level==1))
+        return strokes
+
+    def tap(self, code, shift=0, hold=.01):
+        try:
+            if shift:
+                self.xt.XTestFakeKeyEvent(self.d,shift,1,0)
+            self.xt.XTestFakeKeyEvent(self.d,code,1,0)
+            self.x.XFlush(self.d)
+            time.sleep(hold)
+        finally:
+            self.xt.XTestFakeKeyEvent(self.d,code,0,0)
+            if shift:
+                self.xt.XTestFakeKeyEvent(self.d,shift,0,0)
+            self.x.XFlush(self.d)
+        time.sleep(.01)
+
+    def send_chat(self, command, trigger_key):
+        """Open the chat, type one known command and send it. False if it was not sent."""
+        if command not in CHAT_COMMANDS:
+            return False
+        strokes=self.chat_strokes(command)
+        enter=self.x.XKeysymToKeycode(self.d,0xff0d)
+        shift=self.x.XKeysymToKeycode(self.d,0xffe1)
+        if not strokes or not enter or not shift:
+            return False
+        buf=(self.c.c_ubyte*32)()
+        def held(k):
+            return bool(k and (buf[k//8] & (1<<(k%8))))
+        for _ in range(8):
+            self.x.XQueryKeymap(self.d,buf)
+            if not held(trigger_key):
+                break
+            time.sleep(.015)
+        # A held modifier would garble the command, and a garbled command is a public chat message.
+        if any(map(held,(shift,self.keys[1],self.keys[2]))) or not self.focused():
+            return False
+        self.tap(enter,hold=CHAT_ENTER_HOLD)
+        time.sleep(CHAT_SETTLE_SECONDS)
+        for code,shifted in strokes:
+            if not self.focused():
+                return False
+            self.tap(code,shift if shifted else 0)
+        time.sleep(CHAT_SETTLE_SECONDS)
+        if not self.focused():
+            return False
+        # Never press Enter again as a retry: if the first one worked, it would reopen the chat.
+        self.tap(enter,hold=CHAT_ENTER_HOLD)
+        return True
 
     def pointer_norm(self):
         c = self.c
@@ -921,6 +1029,11 @@ def hotkey_action(hit, is_overlay_open, game_focused):
     if game_focused:
         return hit
     return None
+
+
+def chat_allowed(plugin, game_focused):
+    """Chat commands never close our UI; they wait until no modal is open and no check is running."""
+    return bool(game_focused and not getattr(plugin, 'modal_open', False) and not ui_busy(plugin))
 
 
 def hotkey_guarded(action, dismissed_at, now):
@@ -1060,6 +1173,15 @@ async def watch(plugin):
                     game_focused=screen.focused() if hit else False
                 except (OSError,AttributeError):
                     continue
+                if hit in CHAT_COMMANDS:
+                    if chat_allowed(plugin, game_focused):
+                        try:
+                            sent=await asyncio.to_thread(screen.send_chat, hit, screen.chat_keys.get(hit, 0))
+                        except (OSError,AttributeError):
+                            sent=False
+                        if not sent:
+                            _log('warning', f"ExileDeck chat command not sent: {hit}")
+                    break
                 action=hotkey_action(hit, ui_active(plugin), game_focused)
                 action=hotkey_guarded(action, getattr(plugin, 'dismissed_at', None), time.monotonic())
                 if action=='close':
@@ -1420,8 +1542,26 @@ CATEGORIES = {
     'Waystones': ('map.waystone', 'Waystone'),
     'Tablets': ('map.tablet', 'Tablet'),
     'Tablet': ('map.tablet', 'Tablet'),
-    'Charms': ('flask', 'Charm'),
+    'Charms': ('flask.charm', 'Charm'),
+    'Life Flasks': ('flask.life', 'Life Flask'),
+    'Mana Flasks': ('flask.mana', 'Mana Flask'),
+    'Relics': ('sanctum.relic', 'Relic'),
 }
+# Magic-only items whose price depends on the base and on every affix.
+FLASK_RELIC_CLASSES = ('Charms', 'Life Flasks', 'Mana Flasks', 'Relics')
+
+# Lowest item level that unlocks every modifier tier (poe2db, 2027-01-01). Higher levels add nothing.
+TOP_TIER_ILVL = 82
+TOP_TIER_ILVL_BY_CATEGORY = {'weapon.wand': 80, 'weapon.staff': 80}
+
+
+def search_ilvl(item):
+    """Item level to search from: the item's own, capped where no better tier is left."""
+    category = item.get('category') or ''
+    if item.get('rarity') == 'Unique' or not category.startswith(('armour.', 'weapon.', 'accessory.')):
+        return item['ilvl']
+    return min(item['ilvl'], TOP_TIER_ILVL_BY_CATEGORY.get(category, TOP_TIER_ILVL))
+
 
 MOD_KINDS = ('explicit', 'implicit', 'enchant', 'rune', 'fractured', 'desecrated')
 
@@ -1429,9 +1569,12 @@ META_LINE = re.compile(
     r'^(?:Item Class|Rarity|Quality|Item Level|Requirements|Requires|Level|Str|Dex|Int|'
     r'Sockets|Armour|Evasion Rating|Energy Shield|Spirit|Block chance|Physical Damage|'
     r'Elemental Damage|Chaos Damage|Critical Hit Chance|Attacks per Second|Weapon Range|'
+    r'Consumes \d+ of|Currently has|'
     r'Reload Time|Charm Slots|Radius|Waystone Tier|Monster Pack Size|Item Rarity|'
     r'Corrupted|Unidentified|Mirrored|Split|Note|Grants Skill|Place into|Right click|'
-    r'Can only be equipped|Limited to|Stack Size|Uses|Lasts|Recovers)\b'
+    r'Can only be equipped|Limited to|Stack Size|Uses|Lasts|Recovers|'
+    # Only with a colon: modifiers can start with the same words.
+    r'(?:Fire|Cold|Lightning) Damage(?=(?: \([^)]*\))?:))\b'
 )
 
 
@@ -1508,7 +1651,7 @@ def load_stats():
     groups = request(TRADE + 'data/stats', ttl=86400)['result']
     by_kind = defaultdict(dict)
     for g in groups:
-        if not isinstance(g, dict) or g.get('id') not in MOD_KINDS:
+        if not isinstance(g, dict) or g.get('id') not in MOD_KINDS + ('sanctum',):
             continue
         bucket = by_kind[g['id']]
         for e in g.get('entries', []):
@@ -1519,14 +1662,43 @@ def load_stats():
 
 ADV_RANGE = re.compile(r'\(([-+]?\d+(?:\.\d+)?)-([-+]?\d+(?:\.\d+)?)\)')
 
+ROLL_WITH_RANGE = re.compile(
+    r'(\d+(?:\.\d+)?)(?:\(([-+]?\d+(?:\.\d+)?)[-–]([-+]?\d+(?:\.\d+)?)\))?')
+
+
+def tier_floor(line):
+    """Lower end of the tier range for each number in an advanced mod line; a fixed number is its own lower end."""
+    return [_int_if_whole(min(float(v) for v in m if v)) for m in ROLL_WITH_RANGE.findall(line)]
+
+
+def has_tier_min(item):
+    return any('tier_min' in m for m in item['mods'])
+
+
+def flask_relic_patterns(pattern, item_class):
+    """Trade wordings to try for a flask, charm or relic line -> [(pattern, negated)]."""
+    pattern = pattern.replace('# metres ', '# metre ')
+    suffix = {'Charms': ' (Charm)', 'Relics': ''}.get(item_class, ' (Flask)')
+    out = [(pattern, False), (pattern + suffix, False)]
+    # The trade site lists '31% reduced X' as '#% increased X' with a negative value.
+    for word, opposite in (('% reduced ', '% increased '), ('% less ', '% more ')):
+        if word in pattern:
+            opposite_pattern = pattern.replace(word, opposite, 1)
+            out += [(opposite_pattern, True), (opposite_pattern + suffix, True)]
+    return out
+
 
 def parse_mods(parts, by_kind, item_class=''):
     mods = []
+    # Only advanced descriptions show ranges, so only there a missing range means a fixed value.
+    advanced = any(line.strip().startswith('{') for section in parts[1:] for line in section.splitlines())
     unmatched = []
     seen_ids = set()
     for section in parts[1:]:
         pending_affix = None
         pending_tier = None
+        header_kind = ''
+        header_tier = None
         for raw_line in section.splitlines():
             line = raw_line.strip()
             if not line:
@@ -1536,6 +1708,8 @@ def parse_mods(parts, by_kind, item_class=''):
                 tier_m = re.search(r'\(Tier:\s*(\d+)\)', line)
                 pending_affix = affix_m[1] if affix_m else None
                 pending_tier = int(tier_m[1]) if tier_m else None
+                header_kind = (pending_affix or '').lower()
+                header_tier = pending_tier
                 continue
             if META_LINE.match(line):
                 pending_affix = pending_tier = None
@@ -1543,23 +1717,25 @@ def parse_mods(parts, by_kind, item_class=''):
             adv_ranges = [(float(a), float(b)) for a, b in ADV_RANGE.findall(line)]
             tag_m = re.search(r'\s*\((implicit|enchant|rune|fractured|desecrated|crafted)\)\s*$', line)
             # Advanced descriptions name the kind in the '{ Implicit Modifier ... }' header;
-            # the line itself often has no '(implicit)' suffix.
-            header_kind = (pending_affix or '').lower()
+            # the line itself often has no '(implicit)' suffix. The header counts for every line below it.
             kind = tag_m[1] if tag_m else (header_kind if header_kind in MOD_KINDS else 'explicit')
             if kind == 'crafted':
                 kind = 'explicit'
             clean = re.sub(r'\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable)\)', '', line).strip()
             clean = re.sub(r'\([-+]?\d+(?:\.\d+)?[-–][-+]?\d+(?:\.\d+)?\)', '', clean)
+            clean = re.sub(r'\s+[-\u2013\u2014]\s+Unscalable Value$', '', clean)
             clean = re.sub(r'\s{2,}', ' ', clean).strip()
             pattern = re.sub(r'\+?\d+(?:\.\d+)?', '#', clean)
             search_order = {
                 'implicit': ('implicit',),
                 'enchant': ('enchant',),
                 'rune': ('rune', 'enchant'),
-                'fractured': ('fractured', 'explicit'),
-                'desecrated': ('desecrated', 'explicit'),
+                # Trade's explicit ids also match fractured and desecrated rolls; the other ids match only their own kind.
+                'fractured': ('explicit', 'fractured'),
+                'desecrated': ('explicit', 'desecrated'),
             }.get(kind, ('explicit',))
             stat_id = None
+            negated = False
             matched_kind = kind
             prefer_local = item_class in ARMOUR_CLASSES or item_class in WEAPON_CLASSES
             local_pat = pattern + ' (Local)'
@@ -1573,6 +1749,13 @@ def parse_mods(parts, by_kind, item_class=''):
                     stat_id = bucket[pattern]
                     matched_kind = k
                     break
+            if item_class in FLASK_RELIC_CLASSES:
+                # Relic modifiers have their own stat group; the same wording under 'explicit' finds no relics.
+                bucket = by_kind.get('sanctum' if item_class == 'Relics' else matched_kind, {})
+                stat_id, negated = next(((bucket[p], neg) for p, neg in flask_relic_patterns(pattern, item_class)
+                                         if p in bucket), (None, False))
+            if kind in ('fractured', 'desecrated'):
+                matched_kind = kind  # keep the tag in the overlay
             hashes = pattern.count('#')
             if stat_id and hashes <= 2 and not re.search(r'-\d', clean):
                 nums = [float(x) for x in re.findall(r'\d+(?:\.\d+)?', clean)]
@@ -1587,7 +1770,7 @@ def parse_mods(parts, by_kind, item_class=''):
                     if roll <= 0:
                         pending_affix = pending_tier = None
                         continue
-                if stat_id not in seen_ids:
+                if stat_id not in seen_ids or roll is not None:
                     seen_ids.add(stat_id)
                     mod = dict(
                         label=clean,
@@ -1596,6 +1779,10 @@ def parse_mods(parts, by_kind, item_class=''):
                         min=calc_min(roll, 80),
                         kind=matched_kind,
                     )
+                    own = by_kind.get('fractured', {})
+                    fractured_id = kind == 'fractured' and (prefer_local and own.get(local_pat) or own.get(pattern))
+                    if fractured_id and fractured_id != stat_id:
+                        mod['fractured_id'] = fractured_id  # lets the overlay search fractured rolls only
                     if hashes == 2 and len(nums) >= 2:
                         range_m = re.search(r'(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)', clean, re.I)
                         if range_m:
@@ -1603,16 +1790,92 @@ def parse_mods(parts, by_kind, item_class=''):
                             mod['hi'] = _int_if_whole(float(range_m.group(2)))
                     if adv_ranges:
                         mod['adv'] = [[_int_if_whole(a), _int_if_whole(b)] for a, b in adv_ranges]
+                    low = tier_floor(line) if advanced and roll is not None else []
+                    if len(low) == hashes and sum(low) > 0:
+                        if is_range_mod(mod):
+                            mod['tier_range'] = low
+                        mod['tier_min'] = low[0] if hashes == 1 else math.floor(sum(low) / 2.0 + 1e-9)
                     if pending_tier is not None:
                         mod['tier'] = pending_tier
                     if pending_affix:
                         mod['affix'] = pending_affix
+                    if negated:
+                        mod['negated'] = True
+                    mod['source_tier'] = header_tier
                     mods.append(mod)
             elif re.search(r'[A-Za-z]', clean) and (re.search(r'\d', clean) or pending_affix) and len(clean) < 120:
                 if len(unmatched) < 8 and not clean.startswith('"'):
                     unmatched.append(clean)
             pending_affix = pending_tier = None
-    return mods, unmatched
+    return merge_repeated_mods(mods), unmatched
+
+
+def roll_spans(mod):
+    """Range of each number in a mod line; a fixed number is its own range."""
+    adv = mod.get('adv') or []
+    if is_range_mod(mod):
+        if len(adv) == 1:  # "Adds 1 to 15(10-20)": the fixed end is the low one
+            return [[mod['lo'], mod['lo']], adv[0]]
+        return adv or [[mod['lo'], mod['lo']], [mod['hi'], mod['hi']]]
+    return adv or [[mod['roll'], mod['roll']]]
+
+
+def fractured_min(mod, minimum):
+    """Minimum for the fractured part of a summed modifier."""
+    share = mod.get('fractured_share')
+    return minimum if minimum is None or not share else max(1, math.floor(minimum * share + 1e-9))
+
+
+def merge_repeated_mods(mods):
+    """Add up lines with the same stat id, e.g. a hybrid affix next to the plain one.
+    Trade knows one value per stat, the sum, so the item gets one row and one filter."""
+    groups = defaultdict(list)
+    for m in mods:
+        groups[m['id']].append(m)
+    for group in groups.values():
+        tiers = [m.pop('source_tier') for m in group]
+        mod = group[0]
+        ranged = is_range_mod(mod)
+        if len(group) == 1 or any(is_range_mod(m) != ranged or m.get('negated') != mod.get('negated') for m in group):
+            continue
+        # Other lines with two numbers, e.g. "5 Rage every 3 seconds", have no meaningful sum.
+        if not ranged and len(re.findall(r'\d+(?:\.\d+)?', mod['label'])) != 1:
+            continue
+        fractured = [m for m in group if m.get('fractured_id')]
+        if fractured and len(fractured) < len(group):
+            # Trade's fractured id sees only the fractured part of the sum.
+            fractured_id = fractured[0]['fractured_id']
+            mod.pop('fractured_id', None)
+            if not ranged:
+                mod['fractured_id'] = fractured_id
+                mod['fractured_share'] = sum(m['roll'] for m in fractured) / sum(m['roll'] for m in group)
+        if any(m.get('adv') for m in group):
+            mod['adv'] = [[_num(sum(min(s) for s in spans)), _num(sum(max(s) for s in spans))]
+                          for spans in zip(*map(roll_spans, group))]
+        if all('tier_min' in m for m in group):
+            if ranged:
+                mod['tier_range'] = [_num(sum(ends)) for ends in zip(*(m['tier_range'] for m in group))]
+                mod['tier_min'] = math.floor(sum(mod['tier_range']) / 2.0 + 1e-9)
+            else:
+                mod['tier_min'] = _num(sum(m['tier_min'] for m in group))
+        else:
+            mod.pop('tier_min', None)
+            mod.pop('tier_range', None)
+        if ranged:
+            mod['parts'] = ' + '.join(f"{m['lo']} to {m['hi']}" for m in group)
+            mod['lo'], mod['hi'] = (_num(sum(m[end] for m in group)) for end in ('lo', 'hi'))
+            mod['roll'] = _num(round((mod['lo'] + mod['hi']) / 2.0, 1))
+            mod['label'] = re.sub(r'\d+(?:\.\d+)? to \d+(?:\.\d+)?', f"{mod['lo']} to {mod['hi']}", mod['label'],
+                                  count=1, flags=re.I)
+        else:
+            mod['parts'] = ' + '.join(str(m['roll']) for m in group)
+            mod['roll'] = _num(sum(m['roll'] for m in group))
+            mod['label'] = re.sub(r'\d+(?:\.\d+)?', str(mod['roll']), mod['label'], count=1)
+        mod['min'] = calc_min(mod['roll'], 80)
+        if all(tiers):
+            mod['tier'] = min(tiers)
+            mod['tiers'] = tiers
+    return [group[0] for group in groups.values()]
 
 
 
@@ -1627,7 +1890,7 @@ WEAPON_CLASSES = ('Bows', 'Crossbows', 'Wands', 'Staves', 'Quarterstaves', 'Scep
 # Normal augment sockets an unmodified item of this class can reach (Artificer's Orb).
 MAX_SOCKETS = {
     'Body Armours': 2, 'Bows': 2, 'Crossbows': 2, 'Staves': 2, 'Quarterstaves': 2,
-    'Two Hand Maces': 2, 'Two Hand Swords': 2, 'Two Hand Axes': 2,
+    'Two Hand Maces': 2, 'Two Hand Swords': 2, 'Two Hand Axes': 2, 'Talismans': 2,
     'Helmets': 1, 'Gloves': 1, 'Boots': 1, 'Shields': 1, 'Tower Shields': 1, 'Crest Shields': 1, 'Targes': 1, 'Bucklers': 1, 'Foci': 1,
     'One Hand Maces': 1, 'One Hand Swords': 1, 'One Hand Axes': 1, 'Claws': 1,
     'Daggers': 1, 'Spears': 1, 'Flails': 1, 'Wands': 1, 'Sceptres': 1,
@@ -1638,6 +1901,7 @@ UNIQUE_SOCKETS = {
     "Mahuxotl's Machination": 2,
 }
 TARGET_QUALITY = 20
+QUALITY_ID = 'type.quality'
 
 PSEUDO_IDS = {
     'ele_res': 'pseudo.pseudo_total_elemental_resistance',
@@ -1649,6 +1913,10 @@ PSEUDO_IDS = {
     'attributes': 'pseudo.pseudo_total_attributes',
     'life': 'pseudo.pseudo_total_life',
     'mana': 'pseudo.pseudo_total_mana',
+}
+EMPTY_AFFIX_IDS = {
+    'prefix': 'pseudo.pseudo_number_of_empty_prefix_mods',
+    'suffix': 'pseudo.pseudo_number_of_empty_suffix_mods',
 }
 EQUIP_IDS = {
     'ar': 'equipment.ar', 'ev': 'equipment.ev', 'es': 'equipment.es',
@@ -1682,6 +1950,14 @@ ATTR_SOURCES = {
     'strength and dexterity': ('str', 'dex'),
     'dexterity and intelligence': ('dex', 'int'),
 }
+# The game copies weapon damage from 1,000 up with a thousands separator, e.g. '414-1,043'.
+_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)'
+
+
+def _to_float(text):
+    return float(text.replace(',', ''))
+
+
 _RES_RE = re.compile(r'^\+?(\d+(?:\.\d+)?)% to (.+)$')
 _ATTR_RE = re.compile(r'^\+?(\d+(?:\.\d+)?) to (.+)$')
 
@@ -1718,6 +1994,7 @@ def _extra(label, ident, roll, kind, sources=(), default=False, **more):
 def pseudo_mods(mods, allow_single=False):
     """Pseudo totals built from the item's own modifier lines.
     allow_single: also offer the total for a single resistance or attribute (rare/magic items)."""
+    mods = [m for m in mods if not m['id'].startswith('sanctum.')]  # relic stats only count inside the trial
     res = {m['id']: resistance_source(m['label']) for m in mods if m.get('roll')}
     res = {k: v for k, v in res.items() if v}
     attrs = {m['id']: attribute_source(m['label']) for m in mods if m.get('roll')}
@@ -1778,17 +2055,43 @@ def pseudo_mods(mods, allow_single=False):
     return out
 
 
+def add_pseudo_tier_min(extras, mods):
+    """Tier minimum of a pseudo total: the same total built from the lower ends of its sources."""
+    lowered = [dict(m, roll=m['tier_min'], label=re.sub(r'\d+(?:\.\d+)?', str(m['tier_min']), m['label'], count=1))
+               for m in mods if 'tier_min' in m]
+    totals = {e['id']: e['roll'] for e in pseudo_mods(lowered, allow_single=True)}
+    for e in extras:
+        if e['id'] in totals:
+            e['tier_min'] = totals[e['id']]
+
+
+def raise_tier_min(item):
+    """Wide tiers can start below 80% of the roll; never search lower than that."""
+    for m in item['mods']:
+        if 'tier_min' not in m:
+            continue
+        percent_min = range_query_min(m['lo'], m['hi'], 80) if is_range_mod(m) else m['min']
+        if percent_min is not None and percent_min > m['tier_min']:
+            m['tier_min'] = percent_min
+            m.pop('tier_range', None)
+    for e in item.get('extras') or []:
+        if 'tier_min' in e:
+            e['tier_min'] = max(e['tier_min'], e['min'])
+
+
 def _damage_average(text):
     text = re.sub(r'\([^)]*\)', '', text)
     total, found = 0.0, False
-    for a, b in re.findall(r'(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)', text):
-        total += (float(a) + float(b)) / 2
+    number = '(' + _NUMBER + r'(?:\.\d+)?)'
+    for a, b in re.findall(number + r'\s*-\s*' + number, text):
+        total += (_to_float(a) + _to_float(b)) / 2
         found = True
     return total if found else None
 
 
 def parse_properties(raw):
     props = {}
+    single_ele = {}
     for line in raw.replace('\r', '').splitlines():
         line = line.strip()
         m = re.match(r'^Quality(?: \([^)]*\))?:\s*\+?(\d+)%', line)
@@ -1802,9 +2105,9 @@ def parse_properties(raw):
             continue
         for key, name in (('ar', 'Armour'), ('ev', 'Evasion Rating'), ('es', 'Energy Shield'),
                           ('ward', 'Runic Ward'), ('spirit', 'Spirit')):
-            m = re.match(r'^' + name + r'(?: \([^)]*\))?:\s*(\d+)', line)
+            m = re.match(r'^' + name + r'(?: \([^)]*\))?:\s*(' + _NUMBER + ')', line)
             if m:
-                props[key] = int(m.group(1))
+                props[key] = int(_to_float(m.group(1)))
         m = re.match(r'^Attacks per Second(?: \([^)]*\))?:\s*(\d+(?:\.\d+)?)', line)
         if m:
             props['aps'] = float(m.group(1))
@@ -1821,6 +2124,14 @@ def parse_properties(raw):
                 avg = _damage_average(m.group(1))
                 if avg:
                     props[key] = avg
+        # A weapon with only one element shows e.g. 'Lightning Damage: 10-273 (lightning)' instead of 'Elemental Damage'.
+        m = re.match(r'^(Fire|Cold|Lightning) Damage(?: \([^)]*\))?:\s*(.+)$', line)
+        if m:
+            avg = _damage_average(m.group(2))
+            if avg:
+                single_ele[m.group(1)] = avg
+    if single_ele and 'ele' not in props:
+        props['ele'] = sum(single_ele.values())
     return props
 
 
@@ -1894,15 +2205,54 @@ def property_filters(item, raw, item_class):
     sockets = props.get('sockets', 0)
     top = max_sockets(item_class, item.get('name', ''), item.get('base', ''))
     potential = max(sockets, top) if modifiable else sockets
+    # Above the normal limits: an Exceptional base, or a socket / quality gained by corruption.
+    # An unidentified unique may have more sockets of its own, so its count says nothing.
+    extra_socket = item_class in MAX_SOCKETS and sockets > top and not item.get('unidentified')
+    overquality = item_class in ARMOUR_CLASSES + WEAPON_CLASSES and quality > TARGET_QUALITY
+    if extra_socket or overquality:
+        item['exceptional'] = ([f'{sockets} sockets'] if extra_socket else []) + \
+                              ([f'{quality}% quality'] if overquality else [])
     if item_class in MAX_SOCKETS or sockets:
         if potential > 0 or sockets > 0:
             out.append(_extra(f'Augment Sockets: {sockets}', EQUIP_IDS['sockets'], sockets, 'property',
-                              default=False, current=sockets, potential=potential, scales=False,
-                              potential_default=potential > sockets))
+                              default=extra_socket, current=sockets, potential=potential, scales=False,
+                              potential_default=potential > sockets, exceptional=extra_socket))
             item['sockets'] = sockets
             item['potential_sockets'] = potential
+    if overquality:
+        # Off on rares: their defences and DPS already include the quality.
+        out.append(_extra(f'Quality: {quality}%', QUALITY_ID, quality, 'property',
+                          default=item['rarity'] != 'Rare', current=quality, potential=quality, scales=False,
+                          exact=True, exceptional=True))
     item['quality_potential'] = bool(q20 and any(p.get('scales') and p['potential'] != p['current'] for p in out))
     return out
+
+
+# One header per affix, also for hybrid, desecrated, fractured, crafted and unrevealed ones.
+_AFFIX_HEADER_RE = re.compile(r'^\s*\{[^"}]*\b(Prefix|Suffix) Modifier\b', re.M)
+_AFFIX_ALLOWED_RE = re.compile(r'^\s*([-+]\d+)(?:\([^)]*\))? (Prefix|Suffix) Modifiers? allowed\b', re.M)
+
+
+def empty_affix_filters(item, raw):
+    """Optional rows for the open prefix and suffix slots of a rare or magic item that can still be modified."""
+    used = [m.lower() for m in _AFFIX_HEADER_RE.findall(raw)]
+    if item['rarity'] not in ('Rare', 'Magic') or not item.get('modifiable') or not used:
+        return []
+    if item.get('category') == 'map.waystone':
+        return []  # open slots do not matter for a Waystone's price
+    if item['rarity'] == 'Magic':
+        base = 1
+    else:
+        base = 2 if item.get('category') in ('jewel', 'map.tablet') else 3
+    slots = {'prefix': base, 'suffix': base}
+    for change, side in _AFFIX_ALLOWED_RE.findall(raw):
+        slots[side.lower()] += int(change)
+    free = {side: top - used.count(side) for side, top in slots.items()}
+    # A 'property' although the id is a pseudo stat: it replaces no mods, so it stays with individual mods.
+    return [_extra(f'Empty {side.title()} Modifiers: {count}', EMPTY_AFFIX_IDS[side], count, 'property',
+                   current=count, exact=True, min=count)
+            for side, count in free.items() if count > 0]
+
 
 def unique_range_min(roll, lo, hi, percent):
     """Default minimum for a variable unique roll: Min % of the roll's position inside its range."""
@@ -2004,6 +2354,12 @@ def known_base_types():
 def known_unique_names():
     """Map of normalized lowercase unique name -> canonical GGG name from live /data/items."""
     return _load_known_items()[1]
+
+
+def magic_base_type(name):
+    """Base type inside a magic item name ('Swift Urn Relic of Merit' -> 'Urn Relic'), or None."""
+    padded = f' {_norm_name(name)} '
+    return max((t for t in known_base_types() if f' {t} ' in padded), key=len, default=None)
 
 
 def _sanitize_query_type(q, category=None):
@@ -2126,9 +2482,15 @@ def parse(raw):
         item['stack_max'] = int(stack_m.group(2).replace(',', ''))
     if item_class in CATEGORIES:
         item['category'], item['category_label'] = CATEGORIES[item_class]
+    if rarity == 'Magic' and item_class in FLASK_RELIC_CLASSES:
+        base = magic_base_type(names[-1])
+        if base:
+            item['base'] = base
+            item['magic_base'] = True
     ilvl_m = re.search(r'(?m)^Item Level:\s*(\d+)', raw)
     if ilvl_m:
         item['ilvl'] = int(ilvl_m[1])
+        item['ilvl_min'] = search_ilvl(item)
     if 'Corrupted' in raw.splitlines():
         item['corrupted'] = True
     if rarity == 'Gem':
@@ -2160,6 +2522,11 @@ def parse(raw):
                         item['unmatched'] = unmatched
             except ValueError:
                 pass
+    if rarity not in ('Rare', 'Magic'):
+        # The lower end of a unique's range is its worst possible roll, so it would not filter anything.
+        for m in item['mods']:
+            m.pop('tier_min', None)
+            m.pop('tier_range', None)
     if rarity == 'Unique' and not unidentified_unique:
         item['mods'], advanced = unique_variable_mods(item['mods'])
         if advanced:
@@ -2171,8 +2538,12 @@ def parse(raw):
     if rarity in ('Rare', 'Magic', 'Unique', 'Normal') and item_class:
         item['item_class'] = item_class
         extras = ([] if unidentified_unique else pseudo_mods(item['mods'], allow_single=rarity in ('Rare', 'Magic'))) + property_filters(item, raw, item_class)
+        if has_tier_min(item):
+            add_pseudo_tier_min(extras, item['mods'])
+        extras += empty_affix_filters(item, raw)
         if extras:
             item['extras'] = extras
+    raise_tier_min(item)  # after the pseudo totals, which add up the plain lower ends
     return item
 
 
@@ -2206,9 +2577,9 @@ def _quote_result(ident, value, rates, source):
     return dict(source=source,quotes=[quote_line(k,value*r) for k,r in rates.items() if k!=ident],rows=[f"{value*r:,.5g} {k}" for k,r in rates.items() if k!=ident])
 
 
-def trade_name_quote(name, league):
-    '''Fallback: lowest online trade listings for an item searched by its base type name.'''
-    q = _sanitize_query_type(dict(status={'option':'available'}, type=_norm_name(name), stats=[dict(type='and', filters=[])]))
+def trade_name_quote(name, league, status='securable'):
+    '''Fallback: lowest trade listings for an item searched by its base type name.'''
+    q = _sanitize_query_type(dict(status={'option': status}, type=_norm_name(name), stats=[dict(type='and', filters=[])]))
     if not q.get('type'):
         return None
     search_url = TRADE + 'search/poe2/' + quote(league, safe='')
@@ -2235,7 +2606,7 @@ def trade_name_quote(name, league):
                 total=match_total(result), sample=sum(map(len, groups.values())))
 
 
-def currency(name, league, socketable=False):
+def currency(name, league, socketable=False, status='securable'):
     categories = ('Currency',) + (SOCKETABLE_CATEGORIES if socketable else ())
     saw_rates = False
     for category in categories:
@@ -2251,7 +2622,7 @@ def currency(name, league, socketable=False):
             return _quote_result(*found, "poe.ninja · per unit")
     if socketable:
         try:
-            fallback = trade_name_quote(name, league)
+            fallback = trade_name_quote(name, league, status)
         except (ValueError, KeyError, TypeError):
             fallback = None
         if fallback:
@@ -2296,9 +2667,12 @@ def parse_options(selected):
             mod_ids = list(mods) if isinstance(mods, (list, tuple, set)) else []
             custom_mins = None
         percent = selected.get('percent', 80)
-        if not isinstance(percent, (int, float)) or percent < 0 or percent > 100:
+        if percent != 'tier' and (not isinstance(percent, (int, float)) or percent < 0 or percent > 100):
             percent = 80
-        status = 'any' if selected.get('status') == 'any' else 'available'
+        # Trade site names: securable = Instant Buyout, available = Instant Buyout and In Person.
+        status = selected.get('status')
+        if status not in ('securable', 'available', 'any'):
+            status = 'available' if selected.get('instant_only') is False else 'securable'
         corrupted = selected.get('corrupted', 'any')
         if corrupted not in ('any', 'true', 'false'):
             corrupted = 'any'
@@ -2306,15 +2680,18 @@ def parse_options(selected):
             mod_ids=mod_ids,
             custom_mins=custom_mins,
             unique=selected.get('unique') if isinstance(selected.get('unique'), str) else None,
-            percent=int(percent),
+            percent=percent if percent == 'tier' else int(percent),
+            tier_default=selected.get('tier_default') is not False,
             match_base=selected.get('match_base'),
             use_ilvl=bool(selected.get('use_ilvl', False)),
             corrupted=corrupted,
             status=status,
+            auto_retry=selected.get('auto_retry') is not False,
             props=selected.get('props') if isinstance(selected.get('props'), dict) else None,
             pseudo=selected.get('pseudo') is not False,
             potential_quality=selected.get('potential_quality') is not False,
             potential_sockets=bool(selected.get('potential_sockets', False)),
+            fractured=selected.get('fractured') if isinstance(selected.get('fractured'), list) else [],
         )
     mod_ids = list(selected) if isinstance(selected, (list, tuple, set)) else []
     return dict(
@@ -2322,14 +2699,17 @@ def parse_options(selected):
         custom_mins=None,
         unique=None,
         percent=80,
+        tier_default=True,
         match_base=None,
         use_ilvl=False,
         corrupted='any',
-        status='available',
+        status='securable',
+        auto_retry=True,
         props=None,
         pseudo=True,
         potential_quality=True,
         potential_sockets=False,
+        fractured=[],
     )
 
 
@@ -2343,7 +2723,7 @@ def extra_roll(e, opts):
     return e.get('current', e.get('roll'))
 
 
-def extra_bounds(item, opts, auto, percent):
+def extra_bounds(item, opts, auto, percent, use_tier=False):
     """Selected pseudo/property filters -> {id: minimum}."""
     extras = item.get('extras') or []
     by_id = {e['id']: e for e in extras}
@@ -2354,7 +2734,7 @@ def extra_bounds(item, opts, auto, percent):
                 if opts.get('pseudo', True) and e.get('default'):
                     chosen[e['id']] = None
             elif e['id'] == EQUIP_IDS['sockets']:
-                if opts.get('potential_sockets') and e.get('potential', 0) > 0:
+                if e.get('default') or (opts.get('potential_sockets') and e.get('potential', 0) > 0):
                     chosen[e['id']] = None
             elif e.get('default'):
                 chosen[e['id']] = None
@@ -2368,8 +2748,10 @@ def extra_bounds(item, opts, auto, percent):
         roll = extra_roll(e, opts)
         if custom is not None and not auto:
             out[ident] = custom
-        elif e['id'] == EQUIP_IDS['sockets']:
+        elif e['id'] == EQUIP_IDS['sockets'] or e.get('exact'):
             out[ident] = roll
+        elif use_tier and 'tier_min' in e:
+            out[ident] = e['tier_min']
         elif percent == 80 and roll == e.get('roll'):
             out[ident] = e['min']
         else:
@@ -2382,9 +2764,14 @@ def plans(item, selected, auto):
     opts = parse_options(selected)
     is_rare_or_magic = item['rarity'] in ('Rare', 'Magic')
     if auto:
+        status = opts['status']
         if is_rare_or_magic:
             ranked = sorted(item['mods'], key=mod_rank)
-            mods = ranked[:2]
+            if item.get('item_class') in FLASK_RELIC_CLASSES:
+                # At most two affixes; a charm's implicit only repeats its base.
+                mods = [m for m in ranked if m['kind'] != 'implicit']
+            else:
+                mods = ranked[:2]
         elif item['rarity'] == 'Unique':
             variable = [m for m in item['mods'] if m.get('variable')]
             notable = [m for m in variable if priority(m) < 100]
@@ -2393,17 +2780,22 @@ def plans(item, selected, auto):
             mods = []
         candidates = []
         if is_rare_or_magic and mods:
-            candidates.append((mods, 80, 'available'))
+            start = 'tier' if opts['tier_default'] and has_tier_min(item) else 80
+            candidates.append((mods, start, status))
             if len(mods) > 1:
-                candidates.append(([min(mods, key=mod_rank)], 60, 'available'))
+                candidates.append(([min(mods, key=mod_rank)], 60, status))
             else:
-                candidates.append(([], 0, 'available'))
+                candidates.append(([], 0, status))
         else:
-            candidates.append((mods, 80, 'available'))
-            candidates.append((mods, 80, 'any'))
+            candidates.append((mods, 80, status))
+            if status != 'securable':
+                candidates.append((mods, 80, 'any'))
             if item['rarity'] == 'Unique' and mods:
-                candidates.append(([], 0, 'available'))
-                candidates.append(([], 0, 'any'))
+                candidates.append(([], 0, status))
+                if status != 'securable':
+                    candidates.append(([], 0, 'any'))
+        if not opts['auto_retry']:
+            candidates = candidates[:1]
     else:
         mods = [m for m in item['mods'] if m['id'] in opts['mod_ids']]
         candidates = [(mods, opts['percent'], opts['status'])]
@@ -2411,8 +2803,11 @@ def plans(item, selected, auto):
     seen = set()
     extras_by_id = {e['id']: e for e in item.get('extras') or []}
     for chosen, percent, status in candidates:
+        use_tier = percent == 'tier' and has_tier_min(item)
+        if percent == 'tier':
+            percent = 80  # for everything without a tier, such as item properties
         bounds = {}
-        extra_sel = extra_bounds(item, opts, auto, percent)
+        extra_sel = extra_bounds(item, opts, auto, percent, use_tier)
         if not auto and opts['custom_mins'] is not None:
             for ident in opts['mod_ids']:
                 if ident in extras_by_id and ident not in extra_sel:
@@ -2432,6 +2827,8 @@ def plans(item, selected, auto):
         for m in chosen:
             if not auto and opts['custom_mins'] is not None and m['id'] in opts['custom_mins']:
                 bounds[m['id']] = opts['custom_mins'][m['id']]
+            elif use_tier and 'tier_min' in m:
+                bounds[m['id']] = m['tier_min']
             elif m.get('variable'):
                 bounds[m['id']] = unique_range_min(m.get('roll'), m['roll_lo'], m['roll_hi'], percent)
             elif is_range_mod(m):
@@ -2442,20 +2839,24 @@ def plans(item, selected, auto):
                 bounds[m['id']] = calc_min(m.get('roll'), percent)
         bounds.update(extra_sel)
         if auto:
-            use_base = not (is_rare_or_magic and bounds and item.get('category'))
+            use_base = bool(item.get('magic_base')) or not (is_rare_or_magic and bounds and item.get('category'))
         elif opts['match_base'] is not None:
             use_base = bool(opts['match_base']) or not item.get('category')
         else:
             use_base = True
         use_ilvl = False if auto else (opts['use_ilvl'] and bool(item.get('ilvl')))
-        corrupted = 'any' if auto else opts['corrupted']
+        if auto:
+            # A corrupted item can no longer be crafted on, so it does not price a clean exceptional one.
+            corrupted = 'false' if item.get('exceptional') and not item.get('corrupted') else 'any'
+        else:
+            corrupted = opts['corrupted']
         key = (status, use_base, use_ilvl, corrupted, tuple(sorted((k, v) for k, v in bounds.items())))
         if key in seen:
             continue
         seen.add(key)
         if is_rare_or_magic:
             if bounds:
-                pct_txt = f" · {percent}%" if percent > 0 else ""
+                pct_txt = " · Tier min" if use_tier else f" · {percent}%" if percent > 0 else ""
                 match = f"{len(bounds)} mod{'s' if len(bounds) > 1 else ''}{pct_txt}"
             else:
                 match = "Base only" if use_base else f"Any {item.get('category_label', item['base'])}"
@@ -2465,12 +2866,15 @@ def plans(item, selected, auto):
             if item['rarity'] == 'Unique':
                 match = f"Unique · {len(bounds)} mod{'s' if len(bounds) > 1 else ''}" if bounds else 'Same unique'
             else:
-                match = "Same base"
+                match = "Exceptional base" if any(extras_by_id.get(i, {}).get('exceptional') for i in bounds) else "Same base"
         if status == 'any':
             match = "Offline possible · " + match
-        step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status, percent=percent,
+        step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status,
+                         percent='tier' if use_tier else percent,
                          pseudo=opts.get('pseudo', True), potential_quality=opts.get('potential_quality', True),
-                         potential_sockets=opts.get('potential_sockets', False))
+                         potential_sockets=opts.get('potential_sockets', False),
+                         fractured=[m['id'] for m in chosen if not auto and m.get('fractured_id')
+                                    and m['id'] in opts['fractured']])
         yield status, bounds, match, step_opts
 
 
@@ -2517,6 +2921,8 @@ def summarize_listed_item(it):
         out['ilvl'] = it['ilvl']
     if it.get('corrupted'):
         out['corrupted'] = True
+    if it.get('sockets'):
+        out['sockets'] = len(it['sockets'])
     if props:
         out['props'] = props
     implicits = [s for s in (_format_trade_mod(m) for m in (it.get('implicitMods') or [])) if s][:3]
@@ -2594,18 +3000,26 @@ def trade_rows(item, league, status, bounds, opts=None):
     opts = opts or {}
     filters = []
     equipment = {}
+    negated = {m['id'] for m in item['mods'] if m.get('negated')}
+    fractured = {m['id']: m for m in item.get('mods') or [] if m['id'] in opts.get('fractured', ())}
     for stat, minimum in bounds.items():
+        if stat == QUALITY_ID:
+            continue
         if stat.startswith('equipment.'):
             if minimum is not None and minimum > 0:
                 equipment[stat.split('.', 1)[1]] = {'min': minimum}
             continue
         f = dict(id=stat)
+        if stat in fractured:
+            f['id'] = fractured[stat]['fractured_id']
+            minimum = fractured_min(fractured[stat], minimum)
         if minimum is not None:
-            f['value'] = {'min': minimum}
+            f['value'] = {'max': -minimum} if stat in negated else {'min': minimum}
         filters.append(f)
     type_f = {'rarity': {'option': item['rarity'].lower()}}
     # Magic item names include prefix/suffix (not valid trade2 base types); search by category when known.
-    use_base = (opts.get('match_base', True) and item['rarity'] != 'Magic') or not item.get('category')
+    base_known = item['rarity'] != 'Magic' or item.get('magic_base')
+    use_base = (opts.get('match_base', True) and base_known) or not item.get('category')
     q = dict(status={'option': status}, stats=[dict(type='and', filters=filters)])
     if item['rarity'] == 'Unique':
         u_type = unique_base_for(item['name'], item['base'])
@@ -2615,8 +3029,10 @@ def trade_rows(item, league, status, bounds, opts=None):
         q['type'] = _norm_name(item['base'])
     else:
         type_f['category'] = {'option': item['category']}
+    if bounds.get(QUALITY_ID):
+        type_f['quality'] = {'min': bounds[QUALITY_ID]}
     if opts.get('use_ilvl') and item.get('ilvl'):
-        type_f['ilvl'] = {'min': item['ilvl']}
+        type_f['ilvl'] = {'min': search_ilvl(item)}
     q['filters'] = {'type_filters': {'filters': type_f}}
     if equipment:
         q['filters']['equipment_filters'] = {'filters': equipment}
@@ -2627,6 +3043,9 @@ def trade_rows(item, league, status, bounds, opts=None):
     if item['rarity'] == 'Unique':
         q['name'] = _norm_name(item['name'])
     _sanitize_query_type(q, category=item.get('category'))
+    has_category = 'category' in (q['filters'].get('type_filters') or {}).get('filters', {})
+    if not (q.get('type') or q.get('name') or has_category):
+        raise ValueError(f"{item['name']} is not in the trade item list, so it can't be priced.")
     search_url = TRADE + 'search/poe2/' + quote(league, safe='')
     retry_note = None
     try:
@@ -2638,6 +3057,7 @@ def trade_rows(item, league, status, bounds, opts=None):
         result, retry_note = _diagnose_400(search_url, q, err)
     ids = result['result'][:10]
     summary = dict(total=match_total(result), sample=0, quotes=[], rows=[], listings=[])
+    summary['search'] = dict(league=league, id=result['id']) if result.get('id') else None
     if retry_note:
         summary['warning'] = retry_note
     if not ids:
@@ -2690,7 +3110,10 @@ def format_mod_bound(mod, minimum):
         return mod['label']
     if mod['label'].count('#') == 0 and len(re.findall(r'\d+(?:\.\d+)?', mod['label'])) >= 2 and ' to ' in mod['label'].lower():
         if is_range_mod(mod):
-            a, b = scaled_range(mod['lo'], mod['hi'], range_scale_for_min(mod['lo'], mod['hi'], minimum))
+            if mod.get('tier_range') and minimum == mod['tier_min']:
+                a, b = mod['tier_range']
+            else:
+                a, b = scaled_range(mod['lo'], mod['hi'], range_scale_for_min(mod['lo'], mod['hi'], minimum))
             return f"{mod['label']} · min {a} to {b} (avg ≥ {minimum})"
         return f"Avg ≥ {minimum} · {mod['label']}"
     text = 'Min ' + re.sub(r'\d+(?:\.\d+)?', str(minimum), mod['label'], count=1)
@@ -2763,7 +3186,7 @@ def price(item, league, selected, auto=False):
                         bounds={}, details=[f'{len(candidates)} uniques use this base'])
         item['identified_as'] = item['name']
     if item['rarity'] == 'Currency':
-        result = currency(item['name'], league, bool(item.get('socketable')))
+        result = currency(item['name'], league, bool(item.get('socketable')), parse_options(selected)['status'])
         add_stack_value(result, item)
         return result
     for attempt, (status, bounds, match, step_opts) in enumerate(plans(item, selected, auto), 1):
@@ -2773,7 +3196,10 @@ def price(item, league, selected, auto=False):
             details = item.get('details', [])[:]
             for m in item['mods']:
                 if m['id'] in bounds:
-                    details.append(format_mod_bound(m, bounds[m['id']]))
+                    if m['id'] in step_opts['fractured']:
+                        details.append(format_mod_bound(m, fractured_min(m, bounds[m['id']])) + ' · fractured only')
+                    else:
+                        details.append(format_mod_bound(m, bounds[m['id']]))
             for e in item.get('extras') or []:
                 if e['id'] in bounds:
                     details.append(format_extra_bound(e, bounds[e['id']], step_opts))
@@ -2801,11 +3227,13 @@ def price(item, league, selected, auto=False):
         return dict(
             match=match,
             details=item.get('details', []),
-            error=f"No priced matches for {item['base']} in {league} after {attempt} searches.",
+            error=f"No priced matches for {item['base']} in {league} after {attempt} search{'es' if attempt > 1 else ''}.",
             automatic=True,
             attempts=attempt,
-            bounds={},
+            # Without retries the searched filters stay selected, so they can be loosened by hand.
+            bounds={} if parse_options(selected)['auto_retry'] else bounds,
             total=summary["total"],
+            search=summary["search"],
             sample=0,
             scope=scope,
             filters=step_opts,
@@ -2816,6 +3244,7 @@ def price(item, league, selected, auto=False):
         automatic=False,
         bounds=bounds,
         total=summary["total"],
+        search=summary["search"],
         sample=0,
         scope=scope,
         filters=step_opts,
@@ -3349,16 +3778,27 @@ class Plugin:
 
     async def set_hotkey(self,key):
         global active_hotkey
-        # The price check and the Waystone / rune check can never share a key.
-        if isinstance(key,str) and key in HOTKEYS and key!=active_rune_hotkey:
+        # The price check, the Waystone / rune check and chat commands can never share a key.
+        if isinstance(key,str) and key in HOTKEYS and key!=active_rune_hotkey and key not in active_chat_hotkeys.values():
             active_hotkey=key
         return active_hotkey
 
     async def set_rune_hotkey(self,key):
         global active_rune_hotkey
-        if isinstance(key,str) and key in HOTKEYS and key!=active_hotkey:
+        if isinstance(key,str) and key in HOTKEYS and key!=active_hotkey and key not in active_chat_hotkeys.values():
             active_rune_hotkey=key
         return active_rune_hotkey
+
+    async def set_chat_hotkeys(self,keys):
+        """Replace all chat command keys; unknown commands and keys already in use are dropped."""
+        global active_chat_hotkeys
+        accepted={}
+        for command in CHAT_COMMANDS:
+            key=keys.get(command) if isinstance(keys,dict) else None
+            if isinstance(key,str) and key in CHAT_HOTKEYS and key not in (active_hotkey,active_rune_hotkey,*accepted.values()):
+                accepted[command]=key
+        active_chat_hotkeys=accepted
+        return dict(accepted)
 
     async def get_hotkeys(self):
         return dict(price=active_hotkey, rune=active_rune_hotkey)

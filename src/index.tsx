@@ -20,8 +20,9 @@ import {
 import {useEffect, useState} from "react";
 import {isRangeMod,rangeQueryMin,rangeScaleForMin,nudgeScale,rangeText,scaledRange} from "./ranges";
 import {FaCoins} from "react-icons/fa";
+import {FracturedToggle} from "./fractured/FracturedToggle";
 
-type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
+type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,fractured_id?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
 type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean};
 type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
 type ExtraOpts={pseudo:boolean,potential_quality:boolean,potential_sockets:boolean};
@@ -41,7 +42,7 @@ type Listing=Coin & {
   explicits?:string[],
   count?:number,
 };
-type SearchFilters={match_base:boolean,use_ilvl:boolean,corrupted:"any"|"true"|"false",status:"available"|"any",percent:number,pseudo?:boolean,potential_quality?:boolean,potential_sockets?:boolean};
+type SearchFilters={match_base:boolean,use_ilvl:boolean,corrupted:"any"|"true"|"false",status:"available"|"any",percent:number,pseudo?:boolean,potential_quality?:boolean,potential_sockets?:boolean,fractured?:string[]};
 type SearchPayload=SearchFilters & {mods:string[]|Record<string,number|null>,props?:Record<string,number|null>,unique?:string};
 type StackValue={have:number,full?:number,rows:(Coin&{have:string,full?:string})[]};
 type Reply={checkedAt?:string,choose?:string[],identified_as?:string,price_fixed?:boolean,stack?:StackValue,quotes?:Quote[],listings?:Listing[],total?:string|null,sample?:number,details?:string[],gems?:string[],match?:string,scope?:string,filters?:SearchFilters,bounds?:Record<string,number|null>,attempts?:number,automatic?:boolean,warning?:string,error?:string,leagues?:string[],item?:Gear,raw?:string,source?:string,rows?:string[]};
@@ -386,6 +387,8 @@ function PriceOverlayModal({
     }
     return init;
   });
+  // Ids of fractured mods that are searched as fractured only; the others match any roll.
+  const [fracturedOnly,setFracturedOnly]=useState<string[]>(initialResult.filters?.fractured||[]);
   const [dirty,setDirty]=useState(false);
   // Scale (%) of the shown "X to Y" minimum for two-value mods; null = Any.
   const [rangeScales,setRangeScales]=useState<Record<string,number|null>>(()=>{
@@ -468,6 +471,11 @@ function PriceOverlayModal({
         return next;
       });
     }
+    setDirty(true);
+  }
+
+  function toggleFractured(m:Mod){
+    setFracturedOnly(prev=>prev.includes(m.id)?prev.filter(id=>id!==m.id):[...prev,m.id]);
     setDirty(true);
   }
 
@@ -570,6 +578,7 @@ function PriceOverlayModal({
   function selectAll(on:boolean){
     if(!on){
       setSelectedMods({});
+      setFracturedOnly([]);
       setRangeScales({});
       setSelectedExtras({});
     }else{
@@ -614,6 +623,7 @@ function PriceOverlayModal({
         corrupted,
         status:includeOffline?"any":"available",
         unique:pickedUnique,
+        fractured:fracturedOnly.filter(id=>Object.prototype.hasOwnProperty.call(mods,id)),
       };
       const quote=await query("price",raw,league,payload);
       quote.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
@@ -666,6 +676,7 @@ function PriceOverlayModal({
       setUseIlvl(Boolean(f?.use_ilvl));
       setCorrupted(f?.corrupted || "any");
       setIncludeOffline(f?.status==="any");
+      setFracturedOnly(f?.fractured||[]);
       setDirty(false);
     }catch{
       setResult({error:"Auto search failed."});
@@ -1050,6 +1061,7 @@ function PriceOverlayModal({
                 {modPrefix(m) && <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{modPrefix(m)}</span>}
                 <span>{m.label}</span>{m.range_text && <span style={{color:isOn?"#9fd8ff":"#5f7a8c",marginLeft:5}}>({m.range_text.slice(m.range_text.indexOf(" (")+2)}</span>}
               </DialogButton>
+              {isOn && m.fractured_id && <FracturedToggle only={fracturedOnly.includes(m.id)} disabled={busy} onToggle={()=>toggleFractured(m)}/>}
               {isOn && m.roll!==null && <>
                 <DialogButton
                   className="exiledeck-btn exiledeck-chip"

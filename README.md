@@ -40,6 +40,7 @@ Hover an item in Path of Exile 2 and press your **`F9`** grip button:
 - **A on a Listing**: Inspect that listed item's full mods & tiers.
 - **A on a Modifier**: Toggle the modifier ON/OFF.
 - **`−` / `+`**: Adjust a modifier's minimum roll.
+- **`Any` / `Fractured`** (only on a selected fractured modifier): `Any` also finds items where the modifier is not fractured; `Fractured` finds only items where it is. Applies with the next **Search**.
 - **Top Chips**: Quick-toggle `Auto`, `All Mods`, `Clear`, `Min %`, `Any Class / Exact Base`, `iLvl`, `Corrupted`, `Online / All`, then hit **Search**.
 - **Pseudo & Item Properties**: resistance and attribute mods are combined into pseudo totals (e.g. *total Elemental Resistance*, *total Attributes*); the `Pseudo totals / Individual mods` chip switches back to the single mods. Armour, Evasion, Energy Shield and weapon DPS / pDPS / eDPS are offered as filters. `Quality: 20% potential` prices defences and physical DPS as if the item were 20% quality, and `Sockets: N potential` searches for the sockets the item can still get. Each row can be toggled and its minimum adjusted like a modifier.
 - **B**: Close overlay and return straight to the game.

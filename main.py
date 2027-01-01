@@ -1556,8 +1556,9 @@ def parse_mods(parts, by_kind, item_class=''):
                 'implicit': ('implicit',),
                 'enchant': ('enchant',),
                 'rune': ('rune', 'enchant'),
-                'fractured': ('fractured', 'explicit'),
-                'desecrated': ('desecrated', 'explicit'),
+                # Trade's explicit ids also match fractured and desecrated rolls; the other ids match only their own kind.
+                'fractured': ('explicit', 'fractured'),
+                'desecrated': ('explicit', 'desecrated'),
             }.get(kind, ('explicit',))
             stat_id = None
             matched_kind = kind
@@ -1573,6 +1574,8 @@ def parse_mods(parts, by_kind, item_class=''):
                     stat_id = bucket[pattern]
                     matched_kind = k
                     break
+            if kind in ('fractured', 'desecrated'):
+                matched_kind = kind  # keep the tag in the overlay
             hashes = pattern.count('#')
             if stat_id and hashes <= 2 and not re.search(r'-\d', clean):
                 nums = [float(x) for x in re.findall(r'\d+(?:\.\d+)?', clean)]
@@ -1596,6 +1599,10 @@ def parse_mods(parts, by_kind, item_class=''):
                         min=calc_min(roll, 80),
                         kind=matched_kind,
                     )
+                    own = by_kind.get('fractured', {})
+                    fractured_id = kind == 'fractured' and (prefer_local and own.get(local_pat) or own.get(pattern))
+                    if fractured_id and fractured_id != stat_id:
+                        mod['fractured_id'] = fractured_id  # lets the overlay search fractured rolls only
                     if hashes == 2 and len(nums) >= 2:
                         range_m = re.search(r'(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)', clean, re.I)
                         if range_m:
@@ -2315,6 +2322,7 @@ def parse_options(selected):
             pseudo=selected.get('pseudo') is not False,
             potential_quality=selected.get('potential_quality') is not False,
             potential_sockets=bool(selected.get('potential_sockets', False)),
+            fractured=selected.get('fractured') if isinstance(selected.get('fractured'), list) else [],
         )
     mod_ids = list(selected) if isinstance(selected, (list, tuple, set)) else []
     return dict(
@@ -2330,6 +2338,7 @@ def parse_options(selected):
         pseudo=True,
         potential_quality=True,
         potential_sockets=False,
+        fractured=[],
     )
 
 
@@ -2470,7 +2479,9 @@ def plans(item, selected, auto):
             match = "Offline possible · " + match
         step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status, percent=percent,
                          pseudo=opts.get('pseudo', True), potential_quality=opts.get('potential_quality', True),
-                         potential_sockets=opts.get('potential_sockets', False))
+                         potential_sockets=opts.get('potential_sockets', False),
+                         fractured=[m['id'] for m in chosen if not auto and m.get('fractured_id')
+                                    and m['id'] in opts['fractured']])
         yield status, bounds, match, step_opts
 
 
@@ -2594,12 +2605,13 @@ def trade_rows(item, league, status, bounds, opts=None):
     opts = opts or {}
     filters = []
     equipment = {}
+    fractured_ids = {m['id']: m['fractured_id'] for m in item.get('mods') or [] if m['id'] in opts.get('fractured', ())}
     for stat, minimum in bounds.items():
         if stat.startswith('equipment.'):
             if minimum is not None and minimum > 0:
                 equipment[stat.split('.', 1)[1]] = {'min': minimum}
             continue
-        f = dict(id=stat)
+        f = dict(id=fractured_ids.get(stat, stat))
         if minimum is not None:
             f['value'] = {'min': minimum}
         filters.append(f)
@@ -2773,7 +2785,8 @@ def price(item, league, selected, auto=False):
             details = item.get('details', [])[:]
             for m in item['mods']:
                 if m['id'] in bounds:
-                    details.append(format_mod_bound(m, bounds[m['id']]))
+                    only = ' · fractured only' if m['id'] in step_opts['fractured'] else ''
+                    details.append(format_mod_bound(m, bounds[m['id']]) + only)
             for e in item.get('extras') or []:
                 if e['id'] in bounds:
                     details.append(format_extra_bound(e, bounds[e['id']], step_opts))

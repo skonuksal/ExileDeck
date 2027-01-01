@@ -619,6 +619,80 @@ class FeedbackTests(_NoLiveItems):
         self.assertNotIn('pseudo.pseudo_total_elemental_resistance', ids)
 
 
+class SpecialModSearchTests(unittest.TestCase):
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [{'id': 'explicit.life', 'text': '# to maximum Life'},
+                                       {'id': 'explicit.ms', 'text': '#% increased Movement Speed'}]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.life', 'text': '# to maximum Life'},
+                                        {'id': 'fractured.only', 'text': '#% increased Mana Regeneration Rate'}]},
+        {'id': 'desecrated', 'entries': [{'id': 'desecrated.ms', 'text': '#% increased Movement Speed'}]},
+    ]}
+
+    def mods(self, lines):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse('Rarity: Rare\nStorm Stride\nSekhema Sandals\n--------\n' + lines)['mods']
+
+    def test_fractured_and_desecrated_search_the_normal_modifier(self):
+        # The explicit id also matches fractured and desecrated rolls, not the other way round.
+        mods = self.mods('+113 to maximum Life (fractured)\n30% increased Movement Speed (desecrated)')
+        self.assertEqual([m['id'] for m in mods], ['explicit.life', 'explicit.ms'])
+
+    def test_kind_stays_visible(self):
+        mods = self.mods('+113 to maximum Life (fractured)\n30% increased Movement Speed (desecrated)')
+        self.assertEqual([m['kind'] for m in mods], ['fractured', 'desecrated'])
+
+    def test_modifier_without_a_normal_id_keeps_its_own(self):
+        mods = self.mods('20% increased Mana Regeneration Rate (fractured)')
+        self.assertEqual([(m['id'], m['kind']) for m in mods], [('fractured.only', 'fractured')])
+
+
+class FracturedOnlyTests(_NoLiveItems):
+    RAW = ('Item Class: Boots\nRarity: Rare\nStorm Stride\nSekhema Sandals\n--------\nItem Level: 80\n--------\n'
+           '30% increased Movement Speed (fractured)\n+112 to maximum Life\n')
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [{'id': 'explicit.life', 'text': '# to maximum Life'},
+                                       {'id': 'explicit.ms', 'text': '#% increased Movement Speed'}]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.life', 'text': '# to maximum Life'},
+                                        {'id': 'fractured.ms', 'text': '#% increased Movement Speed'}]},
+    ]}
+
+    def item(self):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(self.RAW)
+
+    def search(self, selected, auto=False):
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(self.item(), 'Standard', selected, auto=auto)
+        self.assertEqual(req.call_count, 2)  # one search, one fetch
+        return res, req.call_args_list[0].args[1]['query']['stats'][0]['filters']
+
+    def test_only_fractured_mods_offer_the_fractured_id(self):
+        mods = {m['id']: m for m in self.item()['mods']}
+        self.assertEqual(mods['explicit.ms']['fractured_id'], 'fractured.ms')
+        self.assertNotIn('fractured_id', mods['explicit.life'])
+
+    def test_any_is_the_default(self):
+        for selected, auto in ((dict(mods={'explicit.ms': 30}), False), ([], True)):
+            res, filters = self.search(selected, auto)
+            self.assertIn('explicit.ms', [f['id'] for f in filters])
+            self.assertNotIn('fractured.ms', [f['id'] for f in filters])
+            self.assertEqual(res['filters']['fractured'], [])
+
+    def test_forced_mod_is_searched_as_fractured(self):
+        res, filters = self.search(dict(mods={'explicit.ms': 30, 'explicit.life': 90}, fractured=['explicit.ms']))
+        self.assertEqual(filters, [{'id': 'fractured.ms', 'value': {'min': 30}},
+                                   {'id': 'explicit.life', 'value': {'min': 90}}])
+        # The overlay keeps using the normal id for selection and minimum.
+        self.assertEqual(res['bounds'], {'explicit.ms': 30, 'explicit.life': 90})
+        self.assertEqual(res['filters']['fractured'], ['explicit.ms'])
+        self.assertTrue(any('fractured only' in d for d in res['details']))
+
+    def test_force_needs_a_selected_fractured_mod(self):
+        _, filters = self.search(dict(mods={'explicit.life': 90}, fractured=['explicit.ms', 'explicit.life', 'x']))
+        self.assertEqual(filters, [{'id': 'explicit.life', 'value': {'min': 90}}])
+
+
 class IdleMemoryTests(unittest.TestCase):
     def test_release_after_idle(self):
         main.cache[('u', 'null')] = (1e18, {'result': []})

@@ -1527,6 +1527,8 @@ def parse_mods(parts, by_kind, item_class=''):
     for section in parts[1:]:
         pending_affix = None
         pending_tier = None
+        header_kind = ''
+        header_tier = None
         for raw_line in section.splitlines():
             line = raw_line.strip()
             if not line:
@@ -1536,6 +1538,8 @@ def parse_mods(parts, by_kind, item_class=''):
                 tier_m = re.search(r'\(Tier:\s*(\d+)\)', line)
                 pending_affix = affix_m[1] if affix_m else None
                 pending_tier = int(tier_m[1]) if tier_m else None
+                header_kind = (pending_affix or '').lower()
+                header_tier = pending_tier
                 continue
             if META_LINE.match(line):
                 pending_affix = pending_tier = None
@@ -1543,8 +1547,7 @@ def parse_mods(parts, by_kind, item_class=''):
             adv_ranges = [(float(a), float(b)) for a, b in ADV_RANGE.findall(line)]
             tag_m = re.search(r'\s*\((implicit|enchant|rune|fractured|desecrated|crafted)\)\s*$', line)
             # Advanced descriptions name the kind in the '{ Implicit Modifier ... }' header;
-            # the line itself often has no '(implicit)' suffix.
-            header_kind = (pending_affix or '').lower()
+            # the line itself often has no '(implicit)' suffix. The header counts for every line below it.
             kind = tag_m[1] if tag_m else (header_kind if header_kind in MOD_KINDS else 'explicit')
             if kind == 'crafted':
                 kind = 'explicit'
@@ -1587,7 +1590,7 @@ def parse_mods(parts, by_kind, item_class=''):
                     if roll <= 0:
                         pending_affix = pending_tier = None
                         continue
-                if stat_id not in seen_ids:
+                if stat_id not in seen_ids or roll is not None:
                     seen_ids.add(stat_id)
                     mod = dict(
                         label=clean,
@@ -1607,12 +1610,58 @@ def parse_mods(parts, by_kind, item_class=''):
                         mod['tier'] = pending_tier
                     if pending_affix:
                         mod['affix'] = pending_affix
+                    mod['source_tier'] = header_tier
                     mods.append(mod)
             elif re.search(r'[A-Za-z]', clean) and (re.search(r'\d', clean) or pending_affix) and len(clean) < 120:
                 if len(unmatched) < 8 and not clean.startswith('"'):
                     unmatched.append(clean)
             pending_affix = pending_tier = None
-    return mods, unmatched
+    return merge_repeated_mods(mods), unmatched
+
+
+def roll_spans(mod):
+    """Range of each number in a mod line; a fixed number is its own range."""
+    adv = mod.get('adv') or []
+    if is_range_mod(mod):
+        if len(adv) == 1:  # "Adds 1 to 15(10-20)": the fixed end is the low one
+            return [[mod['lo'], mod['lo']], adv[0]]
+        return adv or [[mod['lo'], mod['lo']], [mod['hi'], mod['hi']]]
+    return adv or [[mod['roll'], mod['roll']]]
+
+
+def merge_repeated_mods(mods):
+    """Add up lines with the same stat id, e.g. a hybrid affix next to the plain one.
+    Trade knows one value per stat, the sum, so the item gets one row and one filter."""
+    groups = defaultdict(list)
+    for m in mods:
+        groups[m['id']].append(m)
+    for group in groups.values():
+        tiers = [m.pop('source_tier') for m in group]
+        mod = group[0]
+        ranged = is_range_mod(mod)
+        if len(group) == 1 or any(is_range_mod(m) != ranged for m in group):
+            continue
+        # Other lines with two numbers, e.g. "5 Rage every 3 seconds", have no meaningful sum.
+        if not ranged and len(re.findall(r'\d+(?:\.\d+)?', mod['label'])) != 1:
+            continue
+        if any(m.get('adv') for m in group):
+            mod['adv'] = [[_num(sum(min(s) for s in spans)), _num(sum(max(s) for s in spans))]
+                          for spans in zip(*map(roll_spans, group))]
+        if ranged:
+            mod['parts'] = ' + '.join(f"{m['lo']} to {m['hi']}" for m in group)
+            mod['lo'], mod['hi'] = (_num(sum(m[end] for m in group)) for end in ('lo', 'hi'))
+            mod['roll'] = _num(round((mod['lo'] + mod['hi']) / 2.0, 1))
+            mod['label'] = re.sub(r'\d+(?:\.\d+)? to \d+(?:\.\d+)?', f"{mod['lo']} to {mod['hi']}", mod['label'],
+                                  count=1, flags=re.I)
+        else:
+            mod['parts'] = ' + '.join(str(m['roll']) for m in group)
+            mod['roll'] = _num(sum(m['roll'] for m in group))
+            mod['label'] = re.sub(r'\d+(?:\.\d+)?', str(mod['roll']), mod['label'], count=1)
+        mod['min'] = calc_min(mod['roll'], 80)
+        if all(tiers):
+            mod['tier'] = min(tiers)
+            mod['tiers'] = tiers
+    return [group[0] for group in groups.values()]
 
 
 

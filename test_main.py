@@ -1179,6 +1179,122 @@ Item Level: 70
                          [('explicit.stat_4220027924', 26), ('implicit.stat_4220027924', 29)])
 
 
+class RepeatedModTests(_NoLiveItems):
+    """A stat that appears on several affixes is one trade filter with the sum of its rolls."""
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [
+            {'id': 'explicit.phys', 'text': '#% increased Physical Damage'},
+            {'id': 'explicit.acc', 'text': '# to Accuracy Rating'},
+            {'id': 'explicit.adds', 'text': 'Adds # to # Physical Damage'},
+            {'id': 'explicit.life', 'text': '# to maximum Life'},
+            {'id': 'explicit.str', 'text': '# to Strength'},
+            {'id': 'explicit.fire', 'text': '#% to Fire Resistance'},
+            {'id': 'explicit.regen', 'text': '# Life Regeneration per second'},
+            {'id': 'explicit.pierce', 'text': 'Projectiles Pierce all Targets'},
+            {'id': 'explicit.every', 'text': 'Gain # Rage every # seconds'},
+        ]},
+        {'id': 'implicit', 'entries': [
+            {'id': 'implicit.life', 'text': '# to maximum Life'},
+            {'id': 'implicit.str', 'text': '# to Strength'},
+        ]},
+        {'id': 'fractured', 'entries': [{'id': 'fractured.phys', 'text': '#% increased Physical Damage'}]},
+    ]}
+    HYBRID = ('{ Prefix Modifier "Merciless" (Tier: 1) }\n173(170-179)% increased Physical Damage\n'
+              '{ Prefix Modifier "Dictator\'s" (Tier: 2) }\n78(75-79)% increased Physical Damage\n'
+              '+175(175-200) to Accuracy Rating\n')
+
+    def parse(self, mods, item_class='Crossbows', rarity='Rare', props=''):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(f'Item Class: {item_class}\nRarity: {rarity}\nTest Name\nTest Base\n--------\n'
+                              f'{props}Item Level: 80\n--------\n{mods}')
+
+    def mods(self, *args, **kw):
+        return {m['id']: m for m in self.parse(*args, **kw)['mods']}
+
+    def test_hybrid_is_one_row_with_the_sum(self):
+        item = self.parse(self.HYBRID)
+        self.assertEqual([m['id'] for m in item['mods']], ['explicit.phys', 'explicit.acc'])
+        phys, acc = item['mods']
+        self.assertEqual(phys['label'], '251% increased Physical Damage')
+        self.assertEqual((phys['roll'], phys['min'], phys['parts']), (251, 200, '173 + 78'))
+        self.assertEqual((phys['tier'], phys['tiers']), (1, [1, 2]))
+        self.assertEqual((acc['label'], acc['roll']), ('+175 to Accuracy Rating', 175))
+        self.assertNotIn('parts', acc)
+
+    def test_search_sends_the_sum_once(self):
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), ['explicit.phys'], False))
+        self.assertEqual(bounds['explicit.phys'], 200)
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), [], True))
+        self.assertEqual(bounds['explicit.phys'], 200)
+        _, bounds, _, _ = next(main.plans(self.parse(self.HYBRID), {'mods': ['explicit.phys'], 'percent': 60}, False))
+        self.assertEqual(bounds['explicit.phys'], 150)
+
+    def test_range_mods_add_both_ends(self):
+        mod = self.mods('Adds 6 to 11 Physical Damage\nAdds 10 to 20 Physical Damage\n')['explicit.adds']
+        self.assertEqual(mod['label'], 'Adds 16 to 31 Physical Damage')
+        self.assertEqual((mod['lo'], mod['hi'], mod['roll']), (16, 31, 23.5))
+        self.assertEqual(mod['parts'], '6 to 11 + 10 to 20')
+        self.assertEqual(main.format_mod_bound(mod, main.range_query_min(16, 31, 80)),
+                         'Adds 16 to 31 Physical Damage · min 13 to 25 (avg ≥ 19)')
+
+    def test_three_sources_and_decimals(self):
+        mod = self.mods('1.1 Life Regeneration per second\n2.2 Life Regeneration per second\n'
+                        '3.3 Life Regeneration per second\n')['explicit.regen']
+        self.assertEqual((mod['label'], mod['roll'], mod['parts']),
+                         ('6.6 Life Regeneration per second', 6.6, '1.1 + 2.2 + 3.3'))
+
+    def test_different_ids_stay_separate(self):
+        mods = self.mods('+40 to maximum Life (implicit)\n--------\n+98 to maximum Life\n'
+                         '100% increased Physical Damage (fractured)\n50% increased Physical Damage\n')
+        self.assertEqual({k: m['roll'] for k, m in mods.items()},
+                         {'implicit.life': 40, 'explicit.life': 98, 'fractured.phys': 100, 'explicit.phys': 50})
+
+    def test_every_line_below_an_implicit_header_is_implicit(self):
+        mods = self.mods('{ Implicit Modifier }\n+40(30-50) to maximum Life\n+10(5-15) to Strength\n--------\n'
+                         '{ Suffix Modifier "of the Ox" (Tier: 5) }\n+20(18-22) to Strength\n')
+        self.assertEqual({k: m['roll'] for k, m in mods.items()},
+                         {'implicit.life': 40, 'implicit.str': 10, 'explicit.str': 20})
+
+    def test_lines_that_cannot_be_added_are_kept_once(self):
+        mods = self.mods('Projectiles Pierce all Targets\nProjectiles Pierce all Targets\n'
+                         'Gain 5 Rage every 3 seconds\nGain 4 Rage every 3 seconds\n')
+        self.assertIsNone(mods['explicit.pierce']['roll'])
+        self.assertEqual(mods['explicit.every']['label'], 'Gain 5 Rage every 3 seconds')
+        self.assertFalse(any('parts' in m for m in mods.values()))
+
+    def test_negative_line_is_not_added(self):
+        item = self.parse('+30% to Fire Resistance\n-10% to Fire Resistance\n', 'Rings')
+        self.assertEqual([m['roll'] for m in item['mods']], [30])
+        self.assertEqual(item['unmatched'], ['-10% to Fire Resistance'])
+
+    def test_pseudo_totals_count_every_source_once(self):
+        item = self.parse('+90 to maximum Life\n+40 to maximum Life\n+20 to Strength\n'
+                          '+30% to Fire Resistance\n+12% to Fire Resistance\n', 'Rings')
+        extras = {e['id']: e for e in item['extras']}
+        life = extras[main.PSEUDO_IDS['life']]
+        self.assertEqual(life['roll'], 90 + 40 + 2 * 20)
+        self.assertEqual(life['sources'], ['explicit.life', 'explicit.str'])
+        fire = extras[main.PSEUDO_IDS['ele_res']]
+        self.assertEqual((fire['roll'], fire['sources']), (42, ['explicit.fire']))
+
+    def test_weapon_dps_is_unchanged(self):
+        props = 'Physical Damage: 100-200\nAttacks per Second: 2.00\n--------\n'
+        dps = [next(e['roll'] for e in self.parse(mods, props=props)['extras'] if e['id'] == main.EQUIP_IDS['dps'])
+               for mods in (self.HYBRID, '{ Prefix Modifier "Merciless" (Tier: 1) }\n'
+                                         '251(170-279)% increased Physical Damage\n')]
+        self.assertEqual(dps[0], dps[1])
+
+    def test_unique_range_covers_all_sources(self):
+        mods = self.mods('{ Unique Modifier }\n56(50-70)% increased Physical Damage\n'
+                         '{ Unique Modifier }\n20% increased Physical Damage\n'
+                         '{ Unique Modifier }\nAdds 1 to 15(10-20) Physical Damage\n'
+                         '{ Unique Modifier }\nAdds 5(4-6) to 9(8-12) Physical Damage\n', rarity='Unique')
+        phys, adds = mods['explicit.phys'], mods['explicit.adds']
+        self.assertEqual((phys['roll'], phys['roll_lo'], phys['roll_hi']), (76, 70, 90))
+        self.assertEqual(phys['range_text'], '76 (70–90)')
+        self.assertEqual(adds['range_text'], '6 to 24 (5–7 to 18–32)')
+
+
 class Shield400AndWaystoneDispatchTests(unittest.TestCase):
     def test_http_400_surfaces_api_message(self):
         import io, json

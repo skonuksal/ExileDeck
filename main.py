@@ -130,9 +130,15 @@ def curl_fallback(req, label, issue):
     return code, payload, headers
 
 
-# Persistent rate-limit state so plugin reloads never forget GGG cooldowns.
-search_times = []
-rate_windows = {}  # policy -> {'until': monotonic_ts}
+# Trade limits per IP: (requests, window seconds, lock seconds when exceeded), read from GGG's headers on
+# 2027-01-01. GGG changes them without notice, so every response replaces these starting values.
+TRADE_RULES = {
+    'Search': [(5, 10, 60), (15, 60, 300), (30, 300, 1800), (300, 21600, 3600)],
+    'Listings': [(12, 4, 10), (16, 12, 300), (50, 300, 300), (1000, 21600, 1800)],
+}
+trade_rules = {}  # label -> rules from the latest response
+trade_hits = {}  # (label, window) -> [[timestamp, sent by us], ...], oldest first
+_rate_state_loaded = False
 
 
 def _runtime_dir():
@@ -149,13 +155,10 @@ def _rate_file():
 
 
 def _save_rate_state():
-    now_wall = time.time()
-    now_mono = time.monotonic()
-    data = {}
-    for k, ts in wait_until.items():
-        rem = ts - now_mono
-        if rem > 1:
-            data[k] = now_wall + rem
+    """Keep locks and request counts on disk, so a plugin restart does not forget them."""
+    now = time.time()
+    data = {host: until for host, until in wait_until.items() if until > now}
+    data['hits'] = {f'{label}|{period}': hits for (label, period), hits in trade_hits.items()}
     try:
         with open(_rate_file(), 'w', encoding='utf-8') as f:
             json.dump(data, f)
@@ -164,53 +167,96 @@ def _save_rate_state():
 
 
 def _load_rate_state():
-    if wait_until:
+    global _rate_state_loaded
+    if _rate_state_loaded:
         return
+    _rate_state_loaded = True
     try:
         with open(_rate_file(), 'r', encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError):
         return
-    now_wall = time.time()
-    now_mono = time.monotonic()
-    if isinstance(data, dict):
-        for k, wall_ts in data.items():
-            if isinstance(wall_ts, (int, float)) and wall_ts > now_wall:
-                wait_until[k] = now_mono + (wall_ts - now_wall)
+    if not isinstance(data, dict):
+        return
+    now = time.time()
+    for host, until in data.items():
+        if isinstance(until, (int, float)) and now < until < now + 21600:
+            wait_until[host] = until
+    saved = data.get('hits')
+    for key, hits in (saved.items() if isinstance(saved, dict) else ()):
+        label, _, period = key.partition('|')
+        if label in TRADE_RULES and period.isdigit() and isinstance(hits, list):
+            trade_hits[(label, int(period))] = [
+                h for h in hits if isinstance(h, list) and len(h) == 2 and isinstance(h[0], (int, float))]
+
+
+def wait_text(seconds):
+    """'45s', or from 90 seconds on '30 min (18:51)' with the local time it ends."""
+    if seconds < 90:
+        return f"{max(1, math.ceil(seconds))}s"
+    return f"{math.ceil(seconds / 60)} min ({time.strftime('%H:%M', time.localtime(time.time() + seconds))})"
+
+
+def _recent_hits(label, period):
+    """Requests still inside the window, with one second of margin for the trip to the server."""
+    now = time.time()
+    hits = trade_hits.setdefault((label, period), [])
+    hits[:] = [[min(t, now), own] for t, own in hits if now - t < period + 1]
+    return hits
+
+
+def trade_delay(label):
+    """Seconds until the next request fits into every window. The last free request stays unused."""
+    now = time.time()
+    delay = 0.0
+    for most, period, lock_seconds in trade_rules.get(label) or TRADE_RULES[label]:
+        hits = _recent_hits(label, period)
+        room = max(1, most - 1)
+        if len(hits) < room:
+            continue
+        wait = hits[-room][0] + period + 1 - now
+        ours = [t for t, own in hits if own]
+        if len(ours) < len(hits):
+            # The age of requests from other devices is unknown: never wait longer for them than a lock would take.
+            wait = min(wait, hits[-1][0] + lock_seconds + 1 - now)
+            if len(ours) >= room:
+                wait = max(wait, ours[-room] + period + 1 - now)
+        delay = max(delay, wait)
+    return delay
+
+
+def pace_trade(label):
+    """Wait briefly, or refuse the request, before it would exceed a trade limit."""
+    delay = trade_delay(label)
+    if delay > 2.5:
+        raise ValueError(f"ExileDeck pause · Trade limit almost reached. Retry in {wait_text(delay)}.")
+    if delay > 0:
+        time.sleep(delay)
+    for _, period, _ in trade_rules.get(label) or TRADE_RULES[label]:
+        _recent_hits(label, period).append([time.time(), 1])
 
 
 def update_ggg_limits(label, headers):
-    """Respect GGG's live X-Rate-Limit-Ip and X-Rate-Limit-Ip-State headers to avoid 600s penalties."""
-    if not headers:
-        return
+    """Take over GGG's current limits and its request count, which includes other devices on this IP."""
     norm = {k.lower(): v for k, v in headers.items()}
-    limits_hdr = norm.get('x-rate-limit-ip', '')
-    state_hdr = norm.get('x-rate-limit-ip-state', '')
-    if not limits_hdr or not state_hdr:
+    rules, counts = [], []
+    try:
+        for rule, state in zip(norm.get('x-rate-limit-ip', '').split(','), norm.get('x-rate-limit-ip-state', '').split(',')):
+            most, period, lock_seconds = (int(x) for x in rule.split(':'))
+            count, _, active = (int(x) for x in state.split(':'))
+            rules.append((most, period, lock_seconds))
+            counts.append(count)
+            if active > 0:
+                wait_until['Trade'] = max(wait_until.get('Trade', 0), time.time() + active + 1)
+    except ValueError:
         return
-    now = time.monotonic()
-    policy = norm.get('x-rate-limit-policy') or label
-    max_wait = 0.0
-    for lim_part, st_part in zip(limits_hdr.split(','), state_hdr.split(',')):
-        try:
-            max_hits, period, penalty = [int(x) for x in lim_part.strip().split(':')]
-            cur_hits, st_period, active_pen = [int(x) for x in st_part.strip().split(':')]
-        except ValueError:
-            continue
-        if active_pen > 0:
-            max_wait = max(max_wait, active_pen + 1.0)
-        elif cur_hits >= max_hits:
-            # Bucket is full: wait out the window so we NEVER trigger GGG's 600s penalty!
-            max_wait = max(max_wait, min(period, 60) + 1.0)
-        elif max_hits >= 4 and cur_hits >= max_hits - 1:
-            # 1 hit left before penalty: add a small safety buffer.
-            max_wait = max(max_wait, min(period / max(1, max_hits), 3.0))
-    if max_wait > 0:
-        prev = rate_windows.get(policy, 0.0)
-        rate_windows[policy] = max(prev, now + max_wait)
-        if max_wait >= 5:
-            wait_until['Trade'] = max(wait_until.get('Trade', 0.0), now + max_wait)
-            _save_rate_state()
+    trade_rules[label] = rules
+    for (_, period, _), count in zip(rules, counts):
+        hits = _recent_hits(label, period)
+        if count < len(hits):
+            del hits[:len(hits) - count]
+        else:
+            hits += [[time.time(), 0] for _ in range(count - len(hits))]
 
 
 def _disk_cache_path(label, url):
@@ -247,19 +293,6 @@ def _write_disk_cache(label, url, data):
             json.dump(data, f)
     except OSError:
         pass
-
-
-def pace_search():
-    now = time.monotonic()
-    search_times[:] = [t for t in search_times if now-t < 21601]
-    # Stay safely under GGG's anonymous Search buckets (5/10s, 12/60s, 25/300s).
-    delay = max([0] + [search_times[-n]+window+.25-now for n,window in
-                       ((4,10),(12,60),(25,300),(500,21600)) if len(search_times)>=n])
-    if delay>2.5:
-        raise ValueError(f"Trade · Rate-limit guard active. Retry in {int(delay)+1}s.")
-    if delay>0:
-        time.sleep(delay)
-    search_times.append(time.monotonic())
 
 
 _PLUGIN_VER = None
@@ -344,17 +377,13 @@ def request(url, body=None, ttl=300):
         if disk_hit is not None:
             cache[key] = (now + ttl, disk_hit)
             return disk_hit
-    remaining = wait_until.get(host, 0) - now
+    site = 'Trade site' if host == 'Trade' else host
+    remaining = wait_until.get(host, 0) - time.time()
     if remaining > 0:
-        raise ValueError(f"{host} · Rate limit. Retry in {int(remaining)+1}s.")
-    if host == 'Trade':
-        pol_wait = max((ts - now for ts in rate_windows.values()), default=0.0)
-        if pol_wait > 2.5:
-            raise ValueError(f"Trade · Cooling down to avoid 600s limit. Retry in {int(pol_wait)+1}s.")
-        if pol_wait > 0:
-            time.sleep(pol_wait)
+        raise ValueError(f"{site} lock · Too many requests. Retry in {wait_text(remaining)}.")
+    if label in TRADE_RULES:
+        pace_trade(label)
     if label=="Search":
-        pace_search()
         if body is not None:
             _last_http_diag['url'] = url
             _last_http_diag['query_json'] = json.dumps(body, ensure_ascii=False)[:1600]
@@ -376,16 +405,17 @@ def request(url, body=None, ttl=300):
         e.close()
     except (URLError, OSError, HTTPException) as e:
         code, payload, headers = curl_fallback(req, label, network_error(e))
-    if host == 'Trade':
+    if label in TRADE_RULES:
         update_ggg_limits(label, headers)
+        _save_rate_state()
     if code == 429:
         _last_http_diag['http_status'] = 429
         _last_http_diag['api_body'] = payload.decode('utf-8', 'replace')[:1200] if payload else ''
         retry = next((v for k, v in headers.items() if k.lower() == 'retry-after'), '60')
         delay = max(1,int(retry)) if str(retry).isdigit() else 60
-        wait_until[host] = time.monotonic() + delay
+        wait_until[host] = time.time() + delay
         _save_rate_state()
-        raise ValueError(f"{label} · HTTP 429. Retry in {delay}s.")
+        raise ValueError(f"{site} lock · HTTP 429 on {label}, too many requests. Retry in {wait_text(delay)}.")
     if code != 200:
         _last_http_diag['http_status'] = code
         _last_http_diag['api_body'] = payload.decode('utf-8', 'replace')[:1200] if payload else ''

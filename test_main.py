@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import os
+import tempfile
 import inspect
 import unittest, time, types
 from unittest.mock import patch
@@ -100,20 +102,6 @@ class NetworkTests(unittest.TestCase):
         self.assertIn('Trade',main.wait_until)
         self.assertNotIn('poe.ninja',main.wait_until)
         run.assert_not_called()
-
-    def test_ggg_rate_limit_headers(self):
-        main.rate_windows.clear()
-        main.wait_until.clear()
-        with patch('main._save_rate_state'):
-            main.update_ggg_limits('Search', {
-                'X-Rate-Limit-Policy': 'trade-search-request-limit',
-                'X-Rate-Limit-Ip': '5:10:60,15:60:120',
-                'X-Rate-Limit-Ip-State': '5:10:0,6:60:0',
-            })
-        self.assertIn('Trade', main.wait_until)
-        self.assertGreater(main.wait_until['Trade'], main.time.monotonic() + 5)
-        main.rate_windows.clear()
-        main.wait_until.clear()
 
     @patch('main.urlopen')
     def test_non_json(self,open_url):
@@ -1641,3 +1629,162 @@ class ConfigurableRuneHotkeyTests(unittest.TestCase):
         self.assertIn('void setRuneHotkeyBackend(rk)', src)
         self.assertIn('if(rk===hotkey)', src)
         self.assertIn('if(hk===runeHotkey)', src)
+
+
+SEARCH_LIMITS = [(5, 10, 60), (15, 60, 300), (30, 300, 1800), (300, 21600, 3600)]
+FETCH_LIMITS = [(12, 4, 10), (16, 12, 300), (50, 300, 300), (1000, 21600, 1800)]
+
+
+class _TradeServer:
+    """Offline stand-in for the trade site: counts requests and locks like its headers announce."""
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+        self.hits = {'search': [], 'fetch': []}
+        self.sent = {'search': 0, 'fetch': 0}
+        self.locks = 0
+        self.limits = {'search': SEARCH_LIMITS, 'fetch': FETCH_LIMITS}
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def others(self, count, ago=0, kind='search'):
+        self.hits[kind] += [self.now - ago] * count
+
+    def open(self, req, timeout=0, context=None):
+        kind = 'search' if '/search/' in req.full_url else 'fetch'
+        self.sent[kind] += 1
+        self.hits[kind].append(self.now)
+        counts = [sum(self.now - t < period for t in self.hits[kind]) for _, period, _ in self.limits[kind]]
+        broken = [lock for (most, _, lock), n in zip(self.limits[kind], counts) if n > most]
+        headers = {
+            'X-Rate-Limit-Policy': f'trade-{kind}-request-limit',
+            'X-Rate-Limit-Ip': ','.join('%d:%d:%d' % rule for rule in self.limits[kind]),
+            'X-Rate-Limit-Ip-State': ','.join(f'{n}:{rule[1]}:0' for rule, n in zip(self.limits[kind], counts)),
+        }
+        if broken:
+            self.locks += 1
+            raise main.HTTPError(req.full_url, 429, 'slow down', {**headers, 'Retry-After': str(max(broken))}, None)
+        response = types.SimpleNamespace(status=200, headers=headers,
+                                         read=lambda: main.json.dumps({'id': 'q', 'result': ['a']}).encode())
+        return contextlib.nullcontext(response)
+
+
+class TradeRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.server = _TradeServer()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for p in (patch.dict(os.environ, {'DECKY_PLUGIN_RUNTIME_DIR': folder.name}),
+                  patch('main.urlopen', self.server.open),
+                  patch('main.time.time', lambda: self.server.now),
+                  patch('main.time.monotonic', lambda: self.server.now),
+                  patch('main.time.sleep', self.server.sleep)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.forget()
+        self.addCleanup(self.forget)
+        self.query = 0
+
+    def forget(self):
+        """What a plugin restart does to the module state."""
+        main.cache.clear()
+        main.wait_until.clear()
+        main.trade_hits.clear()
+        main.trade_rules.clear()
+        main._rate_state_loaded = False
+
+    def scan(self):
+        self.query += 1
+        main.request(main.TRADE + 'search/poe2/L', {'query': self.query})
+        main.request(main.TRADE + f'fetch/{self.query}')
+
+    def scans(self, count, gap):
+        """Scan at a steady pace and return the messages of the refused ones."""
+        refused = []
+        for _ in range(count):
+            try:
+                self.scan()
+            except ValueError as e:
+                refused.append(str(e))
+            self.server.now += gap
+        return refused
+
+    def test_steady_scans_never_trigger_a_lock(self):
+        for gap in (3, 20):
+            with self.subTest(gap=gap):
+                self.forget()
+                self.server.now += 30000
+                self.scans(400, gap)
+                self.assertEqual(self.server.locks, 0)
+
+    def test_requests_of_other_devices_count(self):
+        self.server.others(25, ago=100)
+        self.assertTrue(self.scans(40, 15))
+        self.assertEqual(self.server.locks, 0)
+
+    def test_count_survives_a_restart(self):
+        self.scans(24, 6)
+        self.forget()
+        self.scans(60, 6)
+        self.assertEqual(self.server.locks, 0)
+
+    def test_paid_search_still_loads_its_listings(self):
+        self.server.others(13, ago=20)
+        self.scan()
+        self.assertEqual(self.server.sent, {'search': 1, 'fetch': 1})
+
+    def test_changed_limits_are_followed(self):
+        self.server.limits['search'] = [(3, 10, 60), (8, 300, 1800)]
+        self.scans(100, 11)
+        self.assertEqual(self.server.locks, 0)
+
+    def test_server_count_corrects_a_count_that_is_too_high(self):
+        main._rate_state_loaded = True
+        main.trade_hits[('Search', 21600)] = [[self.server.now - 400, 0]] * 250
+        self.scan()
+        self.assertEqual(len(main.trade_hits[('Search', 21600)]), 1)
+
+    def test_unknown_requests_never_block_longer_than_the_lock_itself(self):
+        # 298 foreign requests of unknown age fill the 6 hour window.
+        self.server.others(298, ago=20000)
+        self.scan()
+        self.assertEqual(len(self.scans(1, 0)), 1)
+        self.server.now += 3601
+        self.scan()
+        self.assertEqual(self.server.locks, 0)
+
+    def test_own_pause_is_named_with_its_real_length(self):
+        self.scans(14, 4)
+        sent = self.server.sent['search']
+        message = self.scans(1, 0)[0]
+        self.assertRegex(message, r'^ExileDeck pause · .*Retry in \d+s\.$')
+        self.assertNotIn('lock', message.lower())
+        self.assertEqual(self.server.sent['search'], sent)
+
+    def test_lock_of_the_trade_site_is_named_with_its_end(self):
+        self.server.others(30, ago=100)
+        message = self.scans(2, 0)
+        for text in message:
+            self.assertRegex(text, r'^Trade site lock · .*Retry in 30 min \(\d\d:\d\d\)')
+        self.assertIn('HTTP 429', message[0])
+        self.assertEqual(self.server.sent['search'], 1)
+
+    def test_lock_survives_a_restart(self):
+        self.server.others(30, ago=100)
+        self.scans(1, 0)
+        self.forget()
+        self.assertIn('Trade site lock', self.scans(1, 0)[0])
+        self.assertEqual(self.server.sent['search'], 1)
+
+    def test_broken_state_file_is_ignored(self):
+        for text in ('{', '[]', '{"hits": 5}', '{"hits": {"Search|x": [1]}}', '{"hits": {"Search|300": ["a", [1]]}}'):
+            with self.subTest(text=text):
+                self.forget()
+                with open(main._rate_file(), 'w', encoding='utf-8') as f:
+                    f.write(text)
+                self.server.now += 30000
+                self.scan()
+
+    def test_wait_text(self):
+        for seconds, text in ((0.2, '1s'), (59, '59s'), (89, '89s'), (90, '2 min ('), (1800, '30 min (')):
+            self.assertTrue(main.wait_text(seconds).startswith(text), (seconds, main.wait_text(seconds)))

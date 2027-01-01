@@ -14,6 +14,11 @@ class _NoLiveItems(unittest.TestCase):
         self.addCleanup(p1.stop); self.addCleanup(p2.stop)
 
 
+# Decky adds py_modules to the path; the tests have to do it themselves.
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'py_modules'))
+
+
 class Tests(_NoLiveItems):
     def test_non_item(self):
         with self.assertRaises(ValueError):
@@ -556,14 +561,14 @@ class FeedbackTests(_NoLiveItems):
         item = self.parse(GLOVES)
         ex = self.extras(item)
         self.assertEqual(ex['equipment.ar']['current'], 120)
-        # corrupted item cannot gain quality
-        self.assertEqual(ex['equipment.ar']['potential'], 120)
+        # corrupted item cannot gain quality, only the rune in its empty socket: 120 * 1.18
+        self.assertEqual(ex['equipment.ar']['potential'], 141)
         self.assertFalse(item['quality_potential'])
         clean = self.parse(GLOVES.replace("--------\nCorrupted\n", "") + "")
         ex = self.extras(clean)
-        # 120 at 5% -> 120 / 1.05 * 1.2 = 137.1
-        self.assertEqual(ex['equipment.ar']['potential'], 137)
-        self.assertEqual(ex['equipment.ev']['potential'], 125)
+        # 120 at 5% -> 120 / 1.05 * 1.2 = 137.1, with a Greater Iron Rune 137 * 1.18 = 161.7
+        self.assertEqual(ex['equipment.ar']['potential'], 161)
+        self.assertEqual(ex['equipment.ev']['potential'], 147)
         self.assertTrue(clean['quality_potential'])
         self.assertEqual(clean['sockets'], 1)
         self.assertEqual(clean['potential_sockets'], 1)
@@ -590,8 +595,8 @@ class FeedbackTests(_NoLiveItems):
         self.assertNotIn('explicit.stat_3372524247', ids)
         self.assertNotIn('explicit.stat_4080418644', ids)
         eq = q['filters']['equipment_filters']['filters']
-        self.assertEqual(eq['ar'], {'min': 109})
-        self.assertEqual(eq['ev'], {'min': 100})
+        self.assertEqual(eq['ar'], {'min': 128})
+        self.assertEqual(eq['ev'], {'min': 117})
         self.assertNotIn('rune_sockets', eq)
 
     def test_manual_individual_mods_and_current_quality(self):

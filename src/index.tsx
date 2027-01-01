@@ -19,6 +19,7 @@ import {
 } from "@decky/ui";
 import {useEffect, useState} from "react";
 import {isRangeMod,rangeQueryMin,rangeScaleForMin,nudgeScale,rangeText,scaledRange} from "./ranges";
+import {hasPotential,hasRunes,potentialChip,runeLabel} from "./potential";
 import {FaCoins} from "react-icons/fa";
 
 type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
@@ -182,6 +183,7 @@ function extraLabel(e:Extra,o:ExtraOpts){
     return o.potential_sockets && (e.potential??0)!==(e.current??0)
       ? `Augment Sockets: ${roll} (potential, now ${e.current??0})` : `Augment Sockets: ${e.current??0}`;
   }
+  if(o.potential_quality && hasRunes(e))return runeLabel(e);
   const name=e.label.split(":")[0];
   const at20=o.potential_quality && e.scales && roll!==e.current;
   return `${name}: ${roll}${at20?` (at 20% quality, now ${e.current})`:""}`;
@@ -847,13 +849,13 @@ function PriceOverlayModal({
         >
           {extraOpts.pseudo?"Pseudo totals":"Individual mods"}
         </DialogButton>}
-        {item.quality_potential && <DialogButton
+        {hasPotential(item) && <DialogButton
           className="exiledeck-btn exiledeck-chip"
           disabled={busy}
           onClick={()=>changeExtraOpts({potential_quality:!extraOpts.potential_quality})}
           style={chipStyle(extraOpts.potential_quality)}
         >
-          {extraOpts.potential_quality?"Quality: 20% potential":`Quality: ${item.quality??0}% current`}
+          {potentialChip(item,extraOpts.potential_quality)}
         </DialogButton>}
         {canPotentialSockets(item) && <DialogButton
           className="exiledeck-btn exiledeck-chip"

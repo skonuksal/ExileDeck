@@ -1902,6 +1902,8 @@ def property_filters(item, raw, item_class):
             item['sockets'] = sockets
             item['potential_sockets'] = potential
     item['quality_potential'] = bool(q20 and any(p.get('scales') and p['potential'] != p['current'] for p in out))
+    from empty_sockets import add_runes
+    add_runes(item, raw, out)
     return out
 
 def unique_range_min(roll, lo, hi, percent):
@@ -2709,7 +2711,7 @@ def format_extra_bound(e, minimum, opts):
             name = e['label'].split(':')[0]
             text = f"{name}: {roll}"
             if opts.get('potential_quality', True) and e.get('scales') and roll != e.get('current'):
-                text += ' (at 20% quality)'
+                text += f" ({e.get('potential_note', 'at 20% quality')})"
     return text if minimum is None else f"{text} · ≥ {minimum}"
 
 

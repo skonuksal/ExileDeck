@@ -1641,3 +1641,158 @@ class ConfigurableRuneHotkeyTests(unittest.TestCase):
         self.assertIn('void setRuneHotkeyBackend(rk)', src)
         self.assertIn('if(rk===hotkey)', src)
         self.assertIn('if(hk===runeHotkey)', src)
+
+
+class ChatCommandTests(unittest.TestCase):
+    # US layout: '/' is unshifted, '_' is Shift + '-'.
+    CODES = {0xff0d: 36, 0xffe1: 50, 0xffe3: 37, 0xffe9: 64, 0xffc2: 71, 0xffc4: 73, 0xffc6: 75, 0xffc7: 76, ord('_'): 20, ord('/'): 61}
+
+    def setUp(self):
+        self.saved = (main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys)
+        main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys = 'F9', 'F10', {}
+
+    def tearDown(self):
+        main.active_hotkey, main.active_rune_hotkey, main.active_chat_hotkeys = self.saved
+
+    def screen(self, held=(), focus=True):
+        """A Hotkey on a fake X display: records injected keys and reports the held ones."""
+        import ctypes
+        codes = {**self.CODES, **{ord(ch): 100 + i for i, ch in enumerate('abcdefghijklmnopqrstuvwxyz')}}
+        screen = object.__new__(main.Hotkey)
+        screen.c, screen.d = ctypes, 1
+        screen.sent, screen.held = [], set(held)
+
+        def keymap(d, buf):
+            for i in range(32):
+                buf[i] = 0
+            for k in screen.held:
+                buf[k // 8] |= 1 << (k % 8)
+
+        def level_sym(d, code, group, level):
+            if code == 20:
+                return ord('_') if level else ord('-')
+            return 0 if level else next((s for s, k in codes.items() if k == code), 0)
+
+        screen.x = types.SimpleNamespace(
+            XKeysymToKeycode=lambda d, sym: codes.get(sym, 0), XkbKeycodeToKeysym=level_sym,
+            XQueryKeymap=keymap, XFlush=lambda d: None)
+        screen.xt = types.SimpleNamespace(XTestFakeKeyEvent=lambda d, k, down, t: screen.sent.append((k, down)))
+        screen.focused = focus if callable(focus) else lambda: focus
+        screen.bound_name = screen.bound_rune = ''
+        screen.bound_chat = None
+        screen.keys, screen.rune_key = [0, 0, 0, 0], 0
+        screen.down = screen.rune_down = False
+        screen.sync_key()
+        return screen
+
+    def send(self, screen, command):
+        with patch('main.time.sleep'):
+            return screen.send_chat(command, 73)
+
+    def test_all_commands_are_off_by_default(self):
+        self.assertEqual(asyncio.run(main.Plugin().set_chat_hotkeys({})), {})
+        self.assertIsNone(self.screen(held=[73]).poll())
+
+    def test_set_chat_hotkeys_keeps_only_known_commands_and_free_keys(self):
+        p = main.Plugin()
+        got = asyncio.run(p.set_chat_hotkeys({
+            '/hideout': 'F7', '/exit': 'F7', '/leave': 'F9', '/guild': 'F10', '/remaining': 'F4', 'hello': 'F8'}))
+        self.assertEqual(got, {'/hideout': 'F7'})
+        for bad in (None, [], 'F7', {'/hideout': None}, {'/hideout': ['F7']}):
+            self.assertEqual(asyncio.run(p.set_chat_hotkeys(bad)), {})
+
+    def test_f5_is_available_for_chat_commands(self):
+        self.assertEqual(asyncio.run(main.Plugin().set_chat_hotkeys({'/hideout': 'F5'})), {'/hideout': 'F5'})
+        screen = self.screen()
+        screen.held = {71}
+        self.assertEqual(screen.poll(), '/hideout')
+
+    def test_other_hotkeys_cannot_take_a_chat_key(self):
+        p = main.Plugin()
+        asyncio.run(p.set_chat_hotkeys({'/hideout': 'F7'}))
+        self.assertEqual(asyncio.run(p.set_hotkey('F7')), 'F9')
+        self.assertEqual(asyncio.run(p.set_rune_hotkey('F7')), 'F10')
+
+    def test_one_press_reports_one_command(self):
+        main.active_chat_hotkeys = {'/hideout': 'F7'}
+        screen = self.screen()
+        self.assertIsNone(screen.poll())
+        screen.held = {73}
+        self.assertEqual(screen.poll(), '/hideout')
+        self.assertIsNone(screen.poll())
+        screen.held = set()
+        self.assertIsNone(screen.poll())
+        screen.held = {73}
+        screen.sync_edges()
+        self.assertIsNone(screen.poll())
+
+    def test_types_enter_command_enter(self):
+        screen = self.screen()
+        self.assertTrue(self.send(screen, '/exit'))
+        keys = [36, 61, 104, 123, 108, 119, 36]
+        self.assertEqual(screen.sent, [(k, down) for k in keys for down in (1, 0)])
+
+    def test_enter_is_held_across_a_frame_and_waits_for_the_text(self):
+        screen = self.screen()
+        with patch('main.time.sleep', side_effect=lambda s: screen.sent.append(('sleep', s))):
+            self.assertTrue(screen.send_chat('/exit', 73))
+        frame = 1 / 30
+        for at in [i for i, event in enumerate(screen.sent) if event == (36, 1)]:
+            self.assertEqual(screen.sent[at + 1][0], 'sleep')
+            self.assertGreater(screen.sent[at + 1][1], frame)
+        last = max(i for i, event in enumerate(screen.sent) if event == (36, 1))
+        pause = 0
+        while screen.sent[last - 1][0] == 'sleep':
+            last -= 1
+            pause += screen.sent[last][1]
+        self.assertGreater(pause, 2 * frame)
+        self.assertEqual(screen.sent.count((36, 1)), 2)
+
+    def test_shift_is_held_only_for_characters_that_need_it(self):
+        screen = self.screen()
+        self.assertTrue(self.send(screen, '/reset_xp'))
+        at = screen.sent.index((50, 1))
+        self.assertEqual(screen.sent[at:at + 4], [(50, 1), (20, 1), (20, 0), (50, 0)])
+        self.assertEqual(screen.sent.count((50, 1)), 1)
+
+    def test_sends_nothing_when_text_could_be_garbled_or_misdirected(self):
+        for held in (50, 37, 64):
+            screen = self.screen(held=[held])
+            self.assertFalse(self.send(screen, '/hideout'))
+            self.assertEqual(screen.sent, [])
+        unfocused = self.screen(focus=False)
+        self.assertFalse(self.send(unfocused, '/hideout'))
+        self.assertEqual(unfocused.sent, [])
+        screen = self.screen()
+        self.assertFalse(self.send(screen, 'hello'))
+        screen.x.XKeysymToKeycode = lambda d, sym: 0 if sym == ord('/') else 36
+        self.assertFalse(self.send(screen, '/hideout'))
+        self.assertEqual(screen.sent, [])
+
+    def test_stops_typing_when_focus_is_lost(self):
+        left = [True, True, True]
+        screen = self.screen(focus=lambda: bool(left and left.pop()))
+        self.assertFalse(self.send(screen, '/hideout'))
+        self.assertEqual(screen.sent.count((36, 1)), 1)
+        self.assertEqual(len(screen.sent) % 2, 0)
+
+    def test_blocked_by_open_modal_or_running_check_but_not_by_a_panel(self):
+        p = main.Plugin()
+        self.assertTrue(main.chat_allowed(p, True))
+        self.assertFalse(main.chat_allowed(p, False))
+        p.panel = object()
+        self.assertTrue(main.chat_allowed(p, True))
+        p.modal_open = True
+        self.assertFalse(main.chat_allowed(p, True))
+        p.modal_open = False
+        p.begin_busy()
+        self.assertFalse(main.chat_allowed(p, True))
+
+    def test_side_panel_lists_the_same_commands(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        for command in main.CHAT_COMMANDS:
+            self.assertIn(f'["{command}",', src)
+        for key in main.CHAT_HOTKEYS:
+            self.assertRegex(src, rf'CHAT_HOTKEY_OPTIONS=.*"{key}"')
+        self.assertIn('void setChatHotkeysBackend(', src)

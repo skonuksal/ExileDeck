@@ -527,6 +527,13 @@ HOTKEYS = {
 }
 active_hotkey = 'F9'
 active_rune_hotkey = 'F10'
+CHAT_HOTKEYS = {'F5': 0xffc2, **HOTKEYS}
+# GGG's macro rules allow one fixed action per manual key press; a single chat command counts as one.
+# https://www.pathofexile.com/developer/docs/index#policy
+CHAT_COMMANDS = ('/hideout', '/exit', '/leave', '/guild', '/remaining', '/reset_xp')
+CHAT_SETTLE_SECONDS = .08  # after opening the chat and again before sending
+CHAT_ENTER_HOLD = .05  # longer than one frame at 30 fps, so the game cannot miss Enter
+active_chat_hotkeys = {}  # command -> key; empty means all commands are off
 NO_ITEM_COPIED = (
     'No item copied. If your stash or a shop (Ange) is open, the game sends the copy to its search box. '
     'Close it and check the item from your inventory.')
@@ -708,7 +715,7 @@ def capture_frame(display_name=None):
 
 
 class Hotkey:
-    """Observe configured item (F9) and Runeshape (F10) hotkeys on one XWayland display."""
+    """Observe configured item (F9), Runeshape (F10) and chat command hotkeys on one XWayland display."""
     def __init__(self, name):
         import ctypes as c
         self.name = name
@@ -719,7 +726,7 @@ class Hotkey:
         for lib,fn,ret,args in [
             (x,'XOpenDisplay',p,[c.c_char_p]),(x,'XCloseDisplay',i,[p]),
             (x,'XConnectionNumber',i,[p]),
-            (x,'XKeysymToKeycode',c.c_ubyte,[p,u]),(x,'XQueryKeymap',i,[p,p]),
+            (x,'XKeysymToKeycode',c.c_ubyte,[p,u]),(x,'XkbKeycodeToKeysym',u,[p,c.c_ubyte,c.c_uint,c.c_uint]),(x,'XQueryKeymap',i,[p,p]),
             (x,'XGetInputFocus',i,[p,p,p]),(x,'XFetchName',i,[p,u,p]),
             (x,'XFree',i,[p]),(x,'XFlush',i,[p]),
             (x,'XDefaultScreen',i,[p]),(x,'XDisplayWidth',i,[p,i]),(x,'XDisplayHeight',i,[p,i]),
@@ -733,6 +740,7 @@ class Hotkey:
             raise OSError("No X display")
         self.bound_name=''
         self.bound_rune=''
+        self.bound_chat=None
         self.keys=[0,0,0,0]
         self.rune_key=0
         self.down=False
@@ -750,6 +758,11 @@ class Hotkey:
             self.rune_key=self.x.XKeysymToKeycode(self.d,sym) if sym else 0
             self.bound_rune=active_rune_hotkey
             self.rune_down=False
+        if self.bound_chat!=active_chat_hotkeys:
+            self.bound_chat=dict(active_chat_hotkeys)
+            codes={cmd:self.x.XKeysymToKeycode(self.d,CHAT_HOTKEYS[key]) for cmd,key in self.bound_chat.items()}
+            self.chat_keys={cmd:code for cmd,code in codes.items() if code}
+            self.chat_down=set()
 
     def focused(self):
         c=self.c
@@ -774,10 +787,15 @@ class Hotkey:
         rdown=held(self.rune_key)
         redge=rdown and not self.rune_down
         self.rune_down=rdown
+        chat_down={cmd for cmd,code in self.chat_keys.items() if held(code)}
+        chat_edge=chat_down-self.chat_down
+        self.chat_down=chat_down
         if edge and all(self.keys) and not any(map(held,self.keys[1:])):
             return 'item'
         if redge and self.rune_key and self.rune_key!=self.keys[0] and not any(map(held,self.keys[1:])):
             return 'rune'
+        if chat_edge and not any(map(held,self.keys[1:])):
+            return next(cmd for cmd in CHAT_COMMANDS if cmd in chat_edge)
         return None
 
     def sync_edges(self):
@@ -789,6 +807,65 @@ class Hotkey:
             return bool(k and (buf[k//8] & (1<<(k%8))))
         self.down=held(self.keys[0])
         self.rune_down=held(self.rune_key)
+        self.chat_down={cmd for cmd,code in self.chat_keys.items() if held(code)}
+
+    def chat_strokes(self, text):
+        """(keycode, needs Shift) per character in the active layout, or None if one cannot be typed."""
+        strokes=[]
+        for ch in text:
+            code=self.x.XKeysymToKeycode(self.d,ord(ch))
+            level=next((n for n in (0,1) if code and self.x.XkbKeycodeToKeysym(self.d,code,0,n)==ord(ch)),None)
+            if level is None:
+                return None
+            strokes.append((code,level==1))
+        return strokes
+
+    def tap(self, code, shift=0, hold=.01):
+        try:
+            if shift:
+                self.xt.XTestFakeKeyEvent(self.d,shift,1,0)
+            self.xt.XTestFakeKeyEvent(self.d,code,1,0)
+            self.x.XFlush(self.d)
+            time.sleep(hold)
+        finally:
+            self.xt.XTestFakeKeyEvent(self.d,code,0,0)
+            if shift:
+                self.xt.XTestFakeKeyEvent(self.d,shift,0,0)
+            self.x.XFlush(self.d)
+        time.sleep(.01)
+
+    def send_chat(self, command, trigger_key):
+        """Open the chat, type one known command and send it. False if it was not sent."""
+        if command not in CHAT_COMMANDS:
+            return False
+        strokes=self.chat_strokes(command)
+        enter=self.x.XKeysymToKeycode(self.d,0xff0d)
+        shift=self.x.XKeysymToKeycode(self.d,0xffe1)
+        if not strokes or not enter or not shift:
+            return False
+        buf=(self.c.c_ubyte*32)()
+        def held(k):
+            return bool(k and (buf[k//8] & (1<<(k%8))))
+        for _ in range(8):
+            self.x.XQueryKeymap(self.d,buf)
+            if not held(trigger_key):
+                break
+            time.sleep(.015)
+        # A held modifier would garble the command, and a garbled command is a public chat message.
+        if any(map(held,(shift,self.keys[1],self.keys[2]))) or not self.focused():
+            return False
+        self.tap(enter,hold=CHAT_ENTER_HOLD)
+        time.sleep(CHAT_SETTLE_SECONDS)
+        for code,shifted in strokes:
+            if not self.focused():
+                return False
+            self.tap(code,shift if shifted else 0)
+        time.sleep(CHAT_SETTLE_SECONDS)
+        if not self.focused():
+            return False
+        # Never press Enter again as a retry: if the first one worked, it would reopen the chat.
+        self.tap(enter,hold=CHAT_ENTER_HOLD)
+        return True
 
     def pointer_norm(self):
         c = self.c
@@ -921,6 +998,11 @@ def hotkey_action(hit, is_overlay_open, game_focused):
     if game_focused:
         return hit
     return None
+
+
+def chat_allowed(plugin, game_focused):
+    """Chat commands never close our UI; they wait until no modal is open and no check is running."""
+    return bool(game_focused and not getattr(plugin, 'modal_open', False) and not ui_busy(plugin))
 
 
 def hotkey_guarded(action, dismissed_at, now):
@@ -1060,6 +1142,15 @@ async def watch(plugin):
                     game_focused=screen.focused() if hit else False
                 except (OSError,AttributeError):
                     continue
+                if hit in CHAT_COMMANDS:
+                    if chat_allowed(plugin, game_focused):
+                        try:
+                            sent=await asyncio.to_thread(screen.send_chat, hit, screen.chat_keys.get(hit, 0))
+                        except (OSError,AttributeError):
+                            sent=False
+                        if not sent:
+                            _log('warning', f"ExileDeck chat command not sent: {hit}")
+                    break
                 action=hotkey_action(hit, ui_active(plugin), game_focused)
                 action=hotkey_guarded(action, getattr(plugin, 'dismissed_at', None), time.monotonic())
                 if action=='close':
@@ -3349,16 +3440,27 @@ class Plugin:
 
     async def set_hotkey(self,key):
         global active_hotkey
-        # The price check and the Waystone / rune check can never share a key.
-        if isinstance(key,str) and key in HOTKEYS and key!=active_rune_hotkey:
+        # The price check, the Waystone / rune check and chat commands can never share a key.
+        if isinstance(key,str) and key in HOTKEYS and key!=active_rune_hotkey and key not in active_chat_hotkeys.values():
             active_hotkey=key
         return active_hotkey
 
     async def set_rune_hotkey(self,key):
         global active_rune_hotkey
-        if isinstance(key,str) and key in HOTKEYS and key!=active_hotkey:
+        if isinstance(key,str) and key in HOTKEYS and key!=active_hotkey and key not in active_chat_hotkeys.values():
             active_rune_hotkey=key
         return active_rune_hotkey
+
+    async def set_chat_hotkeys(self,keys):
+        """Replace all chat command keys; unknown commands and keys already in use are dropped."""
+        global active_chat_hotkeys
+        accepted={}
+        for command in CHAT_COMMANDS:
+            key=keys.get(command) if isinstance(keys,dict) else None
+            if isinstance(key,str) and key in CHAT_HOTKEYS and key not in (active_hotkey,active_rune_hotkey,*accepted.values()):
+                accepted[command]=key
+        active_chat_hotkeys=accepted
+        return dict(accepted)
 
     async def get_hotkeys(self):
         return dict(price=active_hotkey, rune=active_rune_hotkey)

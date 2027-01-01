@@ -49,10 +49,12 @@ type Reply={checkedAt?:string,choose?:string[],identified_as?:string,price_fixed
 const query=callable<[string,string,string,string[]|SearchPayload],Reply>("query");
 const setHotkeyBackend=callable<[string],string>("set_hotkey");
 const setRuneHotkeyBackend=callable<[string],string>("set_rune_hotkey");
+const setChatHotkeysBackend=callable<[Record<string,string>],Record<string,string>>("set_chat_hotkeys");
 const key="ExileDeck.league";
 const modeKey="ExileDeck.runeshape";
 const hotkeyKey="ExileDeck.hotkey";
 const runeHotkeyKey="ExileDeck.runeHotkey";
+const chatHotkeysKey="ExileDeck.chatHotkeys";
 type History={enabled:boolean,last:string,history:{name:string,stack:number,price:string,coin?:Coin,best:boolean}[]};
 const setUiBusy=callable<[boolean,number|undefined],boolean>("set_ui_busy");
 const uiIsCurrent=callable<[number|undefined],boolean>("ui_is_current");
@@ -113,6 +115,18 @@ const RUNE_HOTKEY_OPTIONS=[
   {label:"F8",data:"F8"},
 ];
 
+// Same commands as CHAT_COMMANDS in main.py. All off by default.
+const CHAT_COMMANDS:[string,string][]=[
+  ["/hideout","Travel to your hideout"],
+  ["/exit","Exit to character selection"],
+  ["/leave","Leave the party"],
+  ["/guild","Travel to your guild hideout"],
+  ["/remaining","Show the monsters remaining"],
+  ["/reset_xp","Reset the experience per hour counter"],
+];
+
+const CHAT_HOTKEY_OPTIONS=[{label:"Off",data:""},...["F5","F6","F7","F8","F9","F10","F11"].map(k=>({label:k,data:k}))];
+
 let activeFrame=0;
 let activeModal:{Close:()=>void}|null=null;
 
@@ -131,6 +145,21 @@ function getRuneHotkey(){
   // Never share a key with the price check: fall back to F10, or F11 if the price check uses F10.
   if(key===getHotkey())return getHotkey()==="F10"?"F11":"F10";
   return key;
+}
+
+function getChatHotkeys():Record<string,string>{
+  const used=[getHotkey(),getRuneHotkey()];
+  const keys:Record<string,string>={};
+  try{
+    const saved=JSON.parse(localStorage.getItem(chatHotkeysKey)||"{}");
+    for(const [command] of CHAT_COMMANDS){
+      const k=saved?.[command];
+      if(!k||used.includes(k)||!CHAT_HOTKEY_OPTIONS.some(o=>o.data===k))continue;
+      keys[command]=k;
+      used.push(k);
+    }
+  }catch{}
+  return keys;
 }
 
 function calcMin(roll:number|null,percent:number){
@@ -1279,6 +1308,24 @@ function WaystoneDangerSettings({hotkey}:{hotkey:string}){
   </>;
 }
 
+function ChatCommandSettings({keys,onPick}:{keys:Record<string,string>,onPick:(command:string,key:string)=>void}){
+  const [open,setOpen]=useState(false);
+  return <>
+    <Row><ButtonItem layout="below" onClick={()=>setOpen(!open)}>
+      {open?"Hide":"Edit"} chat command hotkeys ({Object.keys(keys).length}/{CHAT_COMMANDS.length} on)
+    </ButtonItem></Row>
+    {open && <Row><div style={{fontSize:12,color:"#b0c7d5"}}>One press sends one command while Path of Exile 2 is focused.</div></Row>}
+    {open && CHAT_COMMANDS.map(([command,text])=><Row key={command}><DropdownItem
+      label={command}
+      description={text}
+      layout="below"
+      selectedOption={keys[command]||""}
+      rgOptions={CHAT_HOTKEY_OPTIONS}
+      onChange={({data})=>onPick(command,data)}
+    /></Row>)}
+  </>;
+}
+
 const cardStyle={background:"#122431",borderLeft:"3px solid #64d5bd",padding:"12px",borderRadius:5,fontSize:14,lineHeight:1.5,overflowWrap:"anywhere" as const};
 
 const PERCENT_OPTIONS=[
@@ -1300,7 +1347,23 @@ function Panel(){
   const [lookup,setLookup]=useState(false);
   const [hotkey,setHotkey]=useState<string>(getHotkey);
   const [runeHotkey,setRuneHotkey]=useState<string>(getRuneHotkey);
+  const [chatHotkeys,setChatHotkeys]=useState<Record<string,string>>(getChatHotkeys);
   const [hotkeyNote,setHotkeyNote]=useState("");
+  const chatCommandOn=(k:string)=>Object.keys(chatHotkeys).find(command=>chatHotkeys[command]===k);
+  function pickChatHotkey(command:string,k:string){
+    const other=k?chatCommandOn(k):undefined;
+    const owner=k===hotkey?"price-check":k===runeHotkey?"Waystone / rune check":other!==command?other:undefined;
+    if(k&&owner){
+      setHotkeyNote(`${k} is already the ${owner} hotkey. Pick another key.`);
+      return;
+    }
+    const next={...chatHotkeys};
+    if(k)next[command]=k;else delete next[command];
+    setHotkeyNote("");
+    setChatHotkeys(next);
+    localStorage.setItem(chatHotkeysKey,JSON.stringify(next));
+    void setChatHotkeysBackend(next);
+  }
   const visible=useQuickAccessVisible();
   const [status,setStatus]=useState<History>();
   async function refresh(enabled:boolean|null){
@@ -1433,6 +1496,10 @@ function Panel(){
           setHotkeyNote(`${hk} is already the Waystone / rune check hotkey. Pick another key.`);
           return;
         }
+        if(chatCommandOn(hk)){
+          setHotkeyNote(`${hk} is already the ${chatCommandOn(hk)} hotkey. Pick another key.`);
+          return;
+        }
         setHotkeyNote("");
         setHotkey(hk);
         localStorage.setItem(hotkeyKey,hk);
@@ -1450,12 +1517,17 @@ function Panel(){
           setHotkeyNote(`${rk} is already the price-check hotkey. Pick another key.`);
           return;
         }
+        if(chatCommandOn(rk)){
+          setHotkeyNote(`${rk} is already the ${chatCommandOn(rk)} hotkey. Pick another key.`);
+          return;
+        }
         setHotkeyNote("");
         setRuneHotkey(rk);
         localStorage.setItem(runeHotkeyKey,rk);
         void setRuneHotkeyBackend(rk);
       }}
     /></Row>
+    <ChatCommandSettings keys={chatHotkeys} onPick={pickChatHotkey}/>
     {hotkeyNote && <Row><div style={{fontSize:12,color:"#ffd487"}}>{hotkeyNote}</div></Row>}
     <Row><div style={{fontSize:12,lineHeight:1.5,color:"#b0c7d5"}}>
       {hotkey}: price check. {runeHotkey}: Expedition Runeshape values, or the Waystone danger check when you hover a Waystone (dangerous mods are marked red/orange on the tooltip).
@@ -1601,7 +1673,7 @@ export default definePlugin(()=>{
   const closer=addEventListener("close_overlay",()=>{closePriceOverlay()});
   void settings(getStored(modeKey,"DeckQuote.runeshape")==="true");
   // Send the Waystone / rune key first so a price-check key saved as F10 is not refused as a conflict.
-  void setRuneHotkeyBackend(getRuneHotkey()).then(()=>setHotkeyBackend(getHotkey())).catch(()=>{});
+  void setRuneHotkeyBackend(getRuneHotkey()).then(()=>setHotkeyBackend(getHotkey())).then(()=>setChatHotkeysBackend(getChatHotkeys())).catch(()=>{});
   void setWaystoneOff(dangerOff());
   return {
     onDismount:()=>{

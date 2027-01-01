@@ -1423,6 +1423,19 @@ CATEGORIES = {
     'Charms': ('flask', 'Charm'),
 }
 
+# Lowest item level that unlocks every modifier tier (poe2db, 2027-01-01). Higher levels add nothing.
+TOP_TIER_ILVL = 82
+TOP_TIER_ILVL_BY_CATEGORY = {'weapon.wand': 80, 'weapon.staff': 80}
+
+
+def search_ilvl(item):
+    """Item level to search from: the item's own, capped where no better tier is left."""
+    category = item.get('category') or ''
+    if item.get('rarity') == 'Unique' or not category.startswith(('armour.', 'weapon.', 'accessory.')):
+        return item['ilvl']
+    return min(item['ilvl'], TOP_TIER_ILVL_BY_CATEGORY.get(category, TOP_TIER_ILVL))
+
+
 MOD_KINDS = ('explicit', 'implicit', 'enchant', 'rune', 'fractured', 'desecrated')
 
 META_LINE = re.compile(
@@ -2129,6 +2142,7 @@ def parse(raw):
     ilvl_m = re.search(r'(?m)^Item Level:\s*(\d+)', raw)
     if ilvl_m:
         item['ilvl'] = int(ilvl_m[1])
+        item['ilvl_min'] = search_ilvl(item)
     if 'Corrupted' in raw.splitlines():
         item['corrupted'] = True
     if rarity == 'Gem':
@@ -2616,7 +2630,7 @@ def trade_rows(item, league, status, bounds, opts=None):
     else:
         type_f['category'] = {'option': item['category']}
     if opts.get('use_ilvl') and item.get('ilvl'):
-        type_f['ilvl'] = {'min': item['ilvl']}
+        type_f['ilvl'] = {'min': search_ilvl(item)}
     q['filters'] = {'type_filters': {'filters': type_f}}
     if equipment:
         q['filters']['equipment_filters'] = {'filters': equipment}

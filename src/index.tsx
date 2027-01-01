@@ -23,7 +23,7 @@ import {FaCoins} from "react-icons/fa";
 
 type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
 type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean};
-type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
+type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,ilvl_min?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
 type ExtraOpts={pseudo:boolean,potential_quality:boolean,potential_sockets:boolean};
 type Coin={code:string,name:string,icon?:string,icon_path?:string};
 type Quote=Coin & {amount:string,low?:string,high?:string,count?:number};
@@ -817,7 +817,7 @@ function PriceOverlayModal({
           onClick={()=>{setUseIlvl(!useIlvl);setDirty(true)}}
           style={chipStyle(useIlvl)}
         >
-          {useIlvl?`iLvl ${item.ilvl}+`:"iLvl Any"}
+          {useIlvl?`iLvl ${item.ilvl_min ?? item.ilvl}+`:"iLvl Any"}
         </DialogButton>}
         <DialogButton
           className="exiledeck-btn exiledeck-chip"
@@ -1537,8 +1537,8 @@ function Panel(){
         disabled={!!busy}
         onChange={v=>{setMatchBase(v);setDirty(true)}}/></Row>}
       {item?.ilvl && <Row><ToggleField
-        label={`Min Item Level (${item.ilvl}+)`}
-        description={useIlvl?`Only items with iLvl ≥ ${item.ilvl}`:"Any item level"}
+        label={`Min Item Level (${item.ilvl_min ?? item.ilvl}+)`}
+        description={useIlvl?`Only items with iLvl ≥ ${item.ilvl_min ?? item.ilvl}`:"Any item level"}
         checked={useIlvl}
         disabled={!!busy}
         onChange={v=>{setUseIlvl(v);setDirty(true)}}/></Row>}

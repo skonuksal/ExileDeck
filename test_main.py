@@ -385,7 +385,7 @@ class OverlayTests(_NoLiveItems):
         sent_q = req.call_args_list[0].args[1]['query']
         self.assertEqual(sent_q['type'], 'Gold Ring')
         self.assertEqual(sent_q['status'], {'option': 'any'})
-        self.assertEqual(sent_q['filters']['type_filters']['filters']['ilvl'], {'min': 84})
+        self.assertEqual(sent_q['filters']['type_filters']['filters']['ilvl'], {'min': 82})
         self.assertEqual(sent_q['filters']['misc_filters']['filters']['corrupted'], {'option': 'false'})
 
     def test_currency_icon_attachment(self):
@@ -617,6 +617,31 @@ class FeedbackTests(_NoLiveItems):
         ids = [f['id'] for f in q['stats'][0]['filters']]
         self.assertIn('explicit.stat_3372524247', ids)
         self.assertNotIn('pseudo.pseudo_total_elemental_resistance', ids)
+
+
+class ItemLevelCapTests(unittest.TestCase):
+    def minimum(self, category, ilvl, rarity='Rare'):
+        return main.search_ilvl(dict(category=category, ilvl=ilvl, rarity=rarity))
+
+    def test_level_above_the_last_tier_is_capped(self):
+        for category, cap in [('armour.chest', 82), ('accessory.ring', 82), ('weapon.bow', 82),
+                              ('weapon.sceptre', 82), ('weapon.wand', 80), ('weapon.staff', 80)]:
+            with self.subTest(category=category):
+                self.assertEqual(self.minimum(category, 84), cap)
+                self.assertEqual(self.minimum(category, cap), cap)
+
+    def test_lower_level_is_kept(self):
+        self.assertEqual(self.minimum('armour.chest', 81), 81)
+        self.assertEqual(self.minimum('weapon.wand', 75), 75)
+
+    def test_exact_level_without_a_known_cap(self):
+        self.assertEqual(self.minimum('map.waystone', 84), 84)
+        self.assertEqual(self.minimum(None, 84), 84)
+        self.assertEqual(self.minimum('armour.chest', 84, 'Unique'), 84)
+
+    def test_parsed_item_carries_the_searched_level(self):
+        item = main.parse('Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\nItem Level: 84\n')
+        self.assertEqual((item['ilvl'], item['ilvl_min']), (84, 80))
 
 
 class IdleMemoryTests(unittest.TestCase):

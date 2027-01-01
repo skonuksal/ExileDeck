@@ -46,6 +46,7 @@ Hover an item in Path of Exile 2 and press your **`F9`** grip button:
 - **Uniques**: with advanced item info (hold the advanced-description key while copying), unique mods that can roll are shown with their range, e.g. `56% increased Energy Shield (50–70)`, and fixed rolls are hidden. The default minimum is the Min % of the roll's position inside its range, and **Auto** includes the notable variable rolls. Without advanced info the unique is searched by name as before.
 - **Unidentified uniques**: the uniques that use this base are listed in the overlay; pick one with the controller to price it. If only one unique uses the base, it is picked automatically.
 - **Block, Critical Hit Chance, Attacks per Second, Spirit, Runic Ward** are offered as property filters, in the same rows as Armour and DPS (off by default).
+- **Empty prefix / suffix modifiers**: rare and magic items that can still be modified show their open prefix and suffix slots as separate filters (off by default), because an open slot can still be crafted. Turn on both to require both. Not shown for Waystones. Needs the advanced item info that the hotkey copies.
 - **Likely price fixed**: a warning appears when most of the lowest listings are priced in unusual currencies. Listings from the same seller at the same price are merged into one row with a `×N` count.
 
 *(Currency items show instant per-unit `poe.ninja` quotes. For a stack, the quote card also shows the value of the stack you hold (`Stack Size: x/y`) and of a full stack. Hotkey can be changed in ExileDeck settings.)*

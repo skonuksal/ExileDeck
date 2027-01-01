@@ -619,6 +619,85 @@ class FeedbackTests(_NoLiveItems):
         self.assertNotIn('pseudo.pseudo_total_elemental_resistance', ids)
 
 
+class OpenAffixTests(_NoLiveItems):
+    PREFIX = 'pseudo.pseudo_number_of_empty_prefix_mods'
+    SUFFIX = 'pseudo.pseudo_number_of_empty_suffix_mods'
+    P = '{ Prefix Modifier "Hale" (Tier: 5) }\n+80(70-84) to maximum Life\n'
+    S = '{ Suffix Modifier "of the Whelpling" (Tier: 8) }\n+25(20-29)% to Fire Resistance\n'
+
+    def raw(self, mods, rarity='Rare', item_class='Rings', implicit='', tail=''):
+        name = 'Doom Circle\nGold Ring' if rarity == 'Rare' else 'Hale Gold Ring'
+        return (f'Item Class: {item_class}\nRarity: {rarity}\n{name}\n--------\nItem Level: 80\n--------\n'
+                f'{implicit}{mods}{tail}')
+
+    def open_rows(self, raw):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        return {e['id']: e['roll'] for e in item.get('extras', []) if 'number_of_empty' in e['id']}
+
+    def query(self, raw, selected, auto=False):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(item, 'Standard', selected, auto=auto)
+        return res, req.call_args_list[0].args[1]['query']['stats'][0]['filters']
+
+    def test_one_row_per_open_side(self):
+        self.assertEqual(self.open_rows(self.raw(self.P * 2 + self.S * 3)), {self.PREFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S)), {self.SUFFIX: 2})
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S * 2)), {self.PREFIX: 2, self.SUFFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S * 3)), {})
+
+    def test_maximum_depends_on_rarity_and_class(self):
+        self.assertEqual(self.open_rows(self.raw(self.P, rarity='Magic')), {self.SUFFIX: 1})
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S, rarity='Magic')), {})
+        for item_class in ('Jewels', 'Tablet'):
+            self.assertEqual(self.open_rows(self.raw(self.P + self.S * 2, item_class=item_class)), {self.PREFIX: 1})
+
+    def test_hybrid_special_and_unrevealed_affixes_use_one_slot_each(self):
+        mods = ('{ Prefix Modifier "Pangolin\'s" (Tier: 3) }\n+52(42-57) to Armour\n28(27-32)% increased Armour\n'
+                '{ Desecrated Prefix Modifier "Healthy" (Tier: 12) }\n+24(20-29) to maximum Life\n'
+                '{ Fractured Suffix Modifier "of the Hunt" (Tier: 1) }\n+2 to Level of all Projectile Skills\n'
+                '{ Crafted Suffix Modifier "of Fury" (Tier: 2) — Damage, Critical }\n28(25-29)% increased Critical Damage Bonus\n'
+                '{ Suffix Modifier "Veiled" }\nDesecrated Suffix\n')
+        self.assertEqual(self.open_rows(self.raw(mods)), {self.PREFIX: 1})
+
+    def test_allowed_modifier_lines_shift_the_maximum(self):
+        implicit = '{ Implicit Modifier }\n+1 Prefix Modifier allowed\n-1 Suffix Modifier allowed\n--------\n'
+        self.assertEqual(self.open_rows(self.raw(self.P * 3 + self.S * 2, implicit=implicit)), {self.PREFIX: 1})
+        implicit = '{ Implicit Modifier }\n-2 Prefix Modifiers allowed\n+2 Suffix Modifiers allowed\n--------\n'
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S * 3, implicit=implicit)), {self.SUFFIX: 2})
+
+    def test_no_row_when_unmodifiable_or_unknown(self):
+        for state in ('Corrupted', 'Mirrored', 'Sanctified'):
+            self.assertEqual(self.open_rows(self.raw(self.P, tail=f'--------\n{state}\n')), {})
+        # A plain copy has no affix headers, so the open slots are unknown.
+        self.assertEqual(self.open_rows(self.raw('+80 to maximum Life\n')), {})
+        self.assertEqual(self.open_rows(self.raw(self.P, rarity='Unique')), {})
+
+    def test_no_row_for_waystones(self):
+        self.assertEqual(self.open_rows(self.raw(self.P + self.S, item_class='Waystones')), {})
+
+    def test_row_is_optional_and_searches_the_full_count(self):
+        raw = self.raw(self.P * 3 + self.S)
+        _, filters = self.query(raw, [], auto=True)
+        self.assertNotIn(self.SUFFIX, [f['id'] for f in filters])
+        # The count does not follow Min %, and it stays available with individual mods.
+        res, filters = self.query(raw, dict(mods=[], props={self.SUFFIX: None}, pseudo=False, percent=50))
+        self.assertEqual(filters, [{'id': self.SUFFIX, 'value': {'min': 2}}])
+        self.assertIn('Empty Suffix Modifiers: 2 · ≥ 2', res['details'])
+        _, filters = self.query(raw, dict(mods=[], props={self.SUFFIX: 1}))
+        self.assertEqual(filters, [{'id': self.SUFFIX, 'value': {'min': 1}}])
+
+    def test_both_sides_are_searched_separately_or_together(self):
+        raw = self.raw(self.P + self.S * 2)
+        _, filters = self.query(raw, dict(mods=[], props={self.PREFIX: None}))
+        self.assertEqual(filters, [{'id': self.PREFIX, 'value': {'min': 2}}])
+        _, filters = self.query(raw, dict(mods=[], props={self.PREFIX: None, self.SUFFIX: None}))
+        self.assertEqual(filters, [{'id': self.PREFIX, 'value': {'min': 2}}, {'id': self.SUFFIX, 'value': {'min': 1}}])
+
+
 class IdleMemoryTests(unittest.TestCase):
     def test_release_after_idle(self):
         main.cache[('u', 'null')] = (1e18, {'result': []})

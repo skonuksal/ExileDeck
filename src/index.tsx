@@ -22,7 +22,7 @@ import {isRangeMod,rangeQueryMin,rangeScaleForMin,nudgeScale,rangeText,scaledRan
 import {FaCoins} from "react-icons/fa";
 
 type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
-type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean};
+type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean,exact?:boolean};
 type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
 type ExtraOpts={pseudo:boolean,potential_quality:boolean,potential_sockets:boolean};
 type Coin={code:string,name:string,icon?:string,icon_path?:string};
@@ -498,7 +498,7 @@ function PriceOverlayModal({
   }
 
   function extraMin(e:Extra,o:ExtraOpts,pct:number){
-    if(e.id===SOCKET_ID)return extraRoll(e,o);
+    if(e.id===SOCKET_ID||e.exact)return extraRoll(e,o);
     return calcMin(extraRoll(e,o),pct);
   }
 
@@ -520,7 +520,7 @@ function PriceOverlayModal({
       const cur=prev[e.id];
       const base=cur===null||cur===undefined ? (calcMin(roll,80) ?? roll) : cur;
       let nextVal=dir>0 ? base+step : base-step;
-      nextVal=Math.max(0,Math.min(roll,Math.round(nextVal*10)/10));
+      nextVal=Math.max(e.exact?1:0,Math.min(roll,Math.round(nextVal*10)/10));
       return {...prev,[e.id]:nextVal<=0?null:nextVal};
     });
     setDirty(true);

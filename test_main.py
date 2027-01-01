@@ -1142,6 +1142,43 @@ class WaystoneTests(unittest.TestCase):
         self.assertEqual(main.locate_mods(mods, [])['boxes'], {})
 
 
+class AutoRetryTests(_NoLiveItems):
+    LIFE = dict(label='+90 to maximum Life', id='life', roll=90, min=72)
+    SPEED = dict(label='30% increased Movement Speed', id='ms', roll=30, min=24)
+    ROLL = dict(label='50% increased Energy Shield', id='es', roll=50, min=48, variable=True, roll_lo=40, roll_hi=60)
+    OFF = dict(mods=[], auto_retry=False)
+
+    def item(self, rarity, *mods):
+        return dict(name='Grim Knot', base='Gold Ring', rarity=rarity, mods=list(mods))
+
+    def test_setting_off_stops_after_the_first_search(self):
+        for item in (self.item('Rare', self.LIFE, self.SPEED), self.item('Magic', self.LIFE),
+                     self.item('Unique', self.ROLL), self.item('Gem'), self.item('Normal')):
+            steps = list(main.plans(item, [], True))
+            self.assertGreater(len(steps), 1)
+            self.assertEqual(list(main.plans(item, dict(mods=[], auto_retry=True), True)), steps)
+            self.assertEqual(list(main.plans(item, self.OFF, True)), steps[:1])
+
+    @patch('main.leagues', return_value=['Standard'])
+    @patch('main.request', return_value={'result': []})
+    def test_no_match_keeps_searched_filters_to_loosen(self, req, _):
+        item = self.item('Rare', self.LIFE, self.SPEED)
+        res = main.price(item, 'Standard', self.OFF, auto=True)
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual(res['bounds'], {'life': 72, 'ms': 24})
+        self.assertIn('after 1 search.', res['error'])
+        res = main.price(item, 'Standard', [], auto=True)
+        self.assertEqual(res['bounds'], {})
+        self.assertIn('after 2 searches.', res['error'])
+
+    def test_side_panel_saves_setting(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'index.tsx'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('label="Retry with fewer filters"', src)
+        self.assertIn('localStorage.setItem(autoRetryKey,String(v))', src)
+        self.assertEqual(src.count('query("auto"'), src.count('auto_retry:autoRetry()'))
+
+
 class ImplicitHeaderTests(unittest.TestCase):
     RING = '''Item Class: Rings
 Rarity: Rare

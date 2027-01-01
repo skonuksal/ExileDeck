@@ -43,16 +43,18 @@ type Listing=Coin & {
 };
 type SearchFilters={match_base:boolean,use_ilvl:boolean,corrupted:"any"|"true"|"false",status:"available"|"any",percent:number,pseudo?:boolean,potential_quality?:boolean,potential_sockets?:boolean};
 type SearchPayload=SearchFilters & {mods:string[]|Record<string,number|null>,props?:Record<string,number|null>,unique?:string};
+type AutoPayload={mods:string[],auto_retry:boolean,unique?:string};
 type StackValue={have:number,full?:number,rows:(Coin&{have:string,full?:string})[]};
 type Reply={checkedAt?:string,choose?:string[],identified_as?:string,price_fixed?:boolean,stack?:StackValue,quotes?:Quote[],listings?:Listing[],total?:string|null,sample?:number,details?:string[],gems?:string[],match?:string,scope?:string,filters?:SearchFilters,bounds?:Record<string,number|null>,attempts?:number,automatic?:boolean,warning?:string,error?:string,leagues?:string[],item?:Gear,raw?:string,source?:string,rows?:string[]};
 
-const query=callable<[string,string,string,string[]|SearchPayload],Reply>("query");
+const query=callable<[string,string,string,string[]|SearchPayload|AutoPayload],Reply>("query");
 const setHotkeyBackend=callable<[string],string>("set_hotkey");
 const setRuneHotkeyBackend=callable<[string],string>("set_rune_hotkey");
 const key="ExileDeck.league";
 const modeKey="ExileDeck.runeshape";
 const hotkeyKey="ExileDeck.hotkey";
 const runeHotkeyKey="ExileDeck.runeHotkey";
+const autoRetryKey="ExileDeck.autoRetry";
 type History={enabled:boolean,last:string,history:{name:string,stack:number,price:string,coin?:Coin,best:boolean}[]};
 const setUiBusy=callable<[boolean,number|undefined],boolean>("set_ui_busy");
 const uiIsCurrent=callable<[number|undefined],boolean>("ui_is_current");
@@ -119,6 +121,9 @@ let activeModal:{Close:()=>void}|null=null;
 function getStored(newKey:string,oldKey:string){
   return localStorage.getItem(newKey) ?? localStorage.getItem(oldKey) ?? "";
 }
+
+/** Saved setting: Auto searches again with fewer filters when nothing is found (on by default). */
+function autoRetry(){return localStorage.getItem(autoRetryKey)!=="false"}
 
 function getHotkey(){
   const saved=localStorage.getItem(hotkeyKey)||"F9";
@@ -315,7 +320,7 @@ async function stillCurrent(generation?:number){
 }
 
 async function autoPrice(raw:string,league:string){
-  const result=await query("auto",raw,league,[]);
+  const result=await query("auto",raw,league,{mods:[],auto_retry:autoRetry()});
   result.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
   return result;
 }
@@ -635,7 +640,7 @@ function PriceOverlayModal({
     setBusy(true);
     try{
       const quote=pickedUnique
-        ? await query("auto",raw,league,{mods:[],unique:pickedUnique} as unknown as string[])
+        ? await query("auto",raw,league,{mods:[],auto_retry:autoRetry(),unique:pickedUnique})
         : await autoPrice(raw,league);
       if(raw===latest && (quote.quotes?.length || quote.sample!==undefined)){
         lastQuote={raw,league,result:quote};
@@ -678,7 +683,7 @@ function PriceOverlayModal({
     if(busy)return;
     setBusy(true);
     try{
-      const quote=await query("auto",raw,league,{mods:[],unique:name} as unknown as string[]);
+      const quote=await query("auto",raw,league,{mods:[],auto_retry:autoRetry(),unique:name});
       quote.checkedAt=new Date().toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
       setPickedUnique(name);
       setResult(quote);
@@ -1279,6 +1284,19 @@ function WaystoneDangerSettings({hotkey}:{hotkey:string}){
   </>;
 }
 
+function PriceCheckSettings(){
+  const [retry,setRetry]=useState(autoRetry);
+  const [open,setOpen]=useState(false);
+  return <>
+    <Row><ButtonItem layout="below" onClick={()=>setOpen(!open)}>{open?"Hide":"Edit"} price check settings</ButtonItem></Row>
+    {open && <Row><ToggleField
+      label="Retry with fewer filters"
+      description={retry?"If nothing is found, Auto searches again with fewer filters":"One search per price check; loosen the filters yourself if nothing is found"}
+      checked={retry}
+      onChange={v=>{setRetry(v);localStorage.setItem(autoRetryKey,String(v))}}/></Row>}
+  </>;
+}
+
 const cardStyle={background:"#122431",borderLeft:"3px solid #64d5bd",padding:"12px",borderRadius:5,fontSize:14,lineHeight:1.5,overflowWrap:"anywhere" as const};
 
 const PERCENT_OPTIONS=[
@@ -1468,6 +1486,7 @@ function Panel(){
     {!!leagues.length && <Row><DropdownItem label="League" layout="below" disabled={!!busy}
       selectedOption={league} rgOptions={leagues.map(label=>({label,data:label}))}
       onChange={({data:l})=>{localStorage.setItem(key,l);setLeague(l);setResult({});setDirty(false)}}/></Row>}
+    <PriceCheckSettings/>
     {!!league && <Row><ToggleField label="Gem lookup" description="Search by name without scanning an item." checked={lookup} onChange={setLookup}/></Row>}
     {lookup && league?<GemLookup key={league} league={league}/>:<>
     <Row><div style={cardStyle}>

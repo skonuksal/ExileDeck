@@ -1420,8 +1420,13 @@ CATEGORIES = {
     'Waystones': ('map.waystone', 'Waystone'),
     'Tablets': ('map.tablet', 'Tablet'),
     'Tablet': ('map.tablet', 'Tablet'),
-    'Charms': ('flask', 'Charm'),
+    'Charms': ('flask.charm', 'Charm'),
+    'Life Flasks': ('flask.life', 'Life Flask'),
+    'Mana Flasks': ('flask.mana', 'Mana Flask'),
+    'Relics': ('sanctum.relic', 'Relic'),
 }
+# Magic-only items whose price depends on the base and on every affix.
+FLASK_RELIC_CLASSES = ('Charms', 'Life Flasks', 'Mana Flasks', 'Relics')
 
 MOD_KINDS = ('explicit', 'implicit', 'enchant', 'rune', 'fractured', 'desecrated')
 
@@ -1429,6 +1434,7 @@ META_LINE = re.compile(
     r'^(?:Item Class|Rarity|Quality|Item Level|Requirements|Requires|Level|Str|Dex|Int|'
     r'Sockets|Armour|Evasion Rating|Energy Shield|Spirit|Block chance|Physical Damage|'
     r'Elemental Damage|Chaos Damage|Critical Hit Chance|Attacks per Second|Weapon Range|'
+    r'Consumes \d+ of|Currently has|'
     r'Reload Time|Charm Slots|Radius|Waystone Tier|Monster Pack Size|Item Rarity|'
     r'Corrupted|Unidentified|Mirrored|Split|Note|Grants Skill|Place into|Right click|'
     r'Can only be equipped|Limited to|Stack Size|Uses|Lasts|Recovers)\b'
@@ -1508,7 +1514,7 @@ def load_stats():
     groups = request(TRADE + 'data/stats', ttl=86400)['result']
     by_kind = defaultdict(dict)
     for g in groups:
-        if not isinstance(g, dict) or g.get('id') not in MOD_KINDS:
+        if not isinstance(g, dict) or g.get('id') not in MOD_KINDS + ('sanctum',):
             continue
         bucket = by_kind[g['id']]
         for e in g.get('entries', []):
@@ -1518,6 +1524,19 @@ def load_stats():
 
 
 ADV_RANGE = re.compile(r'\(([-+]?\d+(?:\.\d+)?)-([-+]?\d+(?:\.\d+)?)\)')
+
+
+def flask_relic_patterns(pattern, item_class):
+    """Trade wordings to try for a flask, charm or relic line -> [(pattern, negated)]."""
+    pattern = pattern.replace('# metres ', '# metre ')
+    suffix = {'Charms': ' (Charm)', 'Relics': ''}.get(item_class, ' (Flask)')
+    out = [(pattern, False), (pattern + suffix, False)]
+    # The trade site lists '31% reduced X' as '#% increased X' with a negative value.
+    for word, opposite in (('% reduced ', '% increased '), ('% less ', '% more ')):
+        if word in pattern:
+            opposite_pattern = pattern.replace(word, opposite, 1)
+            out += [(opposite_pattern, True), (opposite_pattern + suffix, True)]
+    return out
 
 
 def parse_mods(parts, by_kind, item_class=''):
@@ -1550,6 +1569,7 @@ def parse_mods(parts, by_kind, item_class=''):
                 kind = 'explicit'
             clean = re.sub(r'\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable)\)', '', line).strip()
             clean = re.sub(r'\([-+]?\d+(?:\.\d+)?[-–][-+]?\d+(?:\.\d+)?\)', '', clean)
+            clean = re.sub(r'\s+[-\u2013\u2014]\s+Unscalable Value$', '', clean)
             clean = re.sub(r'\s{2,}', ' ', clean).strip()
             pattern = re.sub(r'\+?\d+(?:\.\d+)?', '#', clean)
             search_order = {
@@ -1560,6 +1580,7 @@ def parse_mods(parts, by_kind, item_class=''):
                 'desecrated': ('desecrated', 'explicit'),
             }.get(kind, ('explicit',))
             stat_id = None
+            negated = False
             matched_kind = kind
             prefer_local = item_class in ARMOUR_CLASSES or item_class in WEAPON_CLASSES
             local_pat = pattern + ' (Local)'
@@ -1573,6 +1594,11 @@ def parse_mods(parts, by_kind, item_class=''):
                     stat_id = bucket[pattern]
                     matched_kind = k
                     break
+            if item_class in FLASK_RELIC_CLASSES:
+                # Relic modifiers have their own stat group; the same wording under 'explicit' finds no relics.
+                bucket = by_kind.get('sanctum' if item_class == 'Relics' else matched_kind, {})
+                stat_id, negated = next(((bucket[p], neg) for p, neg in flask_relic_patterns(pattern, item_class)
+                                         if p in bucket), (None, False))
             hashes = pattern.count('#')
             if stat_id and hashes <= 2 and not re.search(r'-\d', clean):
                 nums = [float(x) for x in re.findall(r'\d+(?:\.\d+)?', clean)]
@@ -1607,6 +1633,8 @@ def parse_mods(parts, by_kind, item_class=''):
                         mod['tier'] = pending_tier
                     if pending_affix:
                         mod['affix'] = pending_affix
+                    if negated:
+                        mod['negated'] = True
                     mods.append(mod)
             elif re.search(r'[A-Za-z]', clean) and (re.search(r'\d', clean) or pending_affix) and len(clean) < 120:
                 if len(unmatched) < 8 and not clean.startswith('"'):
@@ -1718,6 +1746,7 @@ def _extra(label, ident, roll, kind, sources=(), default=False, **more):
 def pseudo_mods(mods, allow_single=False):
     """Pseudo totals built from the item's own modifier lines.
     allow_single: also offer the total for a single resistance or attribute (rare/magic items)."""
+    mods = [m for m in mods if not m['id'].startswith('sanctum.')]  # relic stats only count inside the trial
     res = {m['id']: resistance_source(m['label']) for m in mods if m.get('roll')}
     res = {k: v for k, v in res.items() if v}
     attrs = {m['id']: attribute_source(m['label']) for m in mods if m.get('roll')}
@@ -2006,6 +2035,12 @@ def known_unique_names():
     return _load_known_items()[1]
 
 
+def magic_base_type(name):
+    """Base type inside a magic item name ('Swift Urn Relic of Merit' -> 'Urn Relic'), or None."""
+    padded = f' {_norm_name(name)} '
+    return max((t for t in known_base_types() if f' {t} ' in padded), key=len, default=None)
+
+
 def _sanitize_query_type(q, category=None):
     """Validate q['type'] and q['name'] against live /data/items right before every search."""
     t = q.get('type')
@@ -2126,6 +2161,11 @@ def parse(raw):
         item['stack_max'] = int(stack_m.group(2).replace(',', ''))
     if item_class in CATEGORIES:
         item['category'], item['category_label'] = CATEGORIES[item_class]
+    if rarity == 'Magic' and item_class in FLASK_RELIC_CLASSES:
+        base = magic_base_type(names[-1])
+        if base:
+            item['base'] = base
+            item['magic_base'] = True
     ilvl_m = re.search(r'(?m)^Item Level:\s*(\d+)', raw)
     if ilvl_m:
         item['ilvl'] = int(ilvl_m[1])
@@ -2384,7 +2424,11 @@ def plans(item, selected, auto):
     if auto:
         if is_rare_or_magic:
             ranked = sorted(item['mods'], key=mod_rank)
-            mods = ranked[:2]
+            if item.get('item_class') in FLASK_RELIC_CLASSES:
+                # At most two affixes; a charm's implicit only repeats its base.
+                mods = [m for m in ranked if m['kind'] != 'implicit']
+            else:
+                mods = ranked[:2]
         elif item['rarity'] == 'Unique':
             variable = [m for m in item['mods'] if m.get('variable')]
             notable = [m for m in variable if priority(m) < 100]
@@ -2442,7 +2486,7 @@ def plans(item, selected, auto):
                 bounds[m['id']] = calc_min(m.get('roll'), percent)
         bounds.update(extra_sel)
         if auto:
-            use_base = not (is_rare_or_magic and bounds and item.get('category'))
+            use_base = bool(item.get('magic_base')) or not (is_rare_or_magic and bounds and item.get('category'))
         elif opts['match_base'] is not None:
             use_base = bool(opts['match_base']) or not item.get('category')
         else:
@@ -2594,6 +2638,7 @@ def trade_rows(item, league, status, bounds, opts=None):
     opts = opts or {}
     filters = []
     equipment = {}
+    negated = {m['id'] for m in item['mods'] if m.get('negated')}
     for stat, minimum in bounds.items():
         if stat.startswith('equipment.'):
             if minimum is not None and minimum > 0:
@@ -2601,11 +2646,12 @@ def trade_rows(item, league, status, bounds, opts=None):
             continue
         f = dict(id=stat)
         if minimum is not None:
-            f['value'] = {'min': minimum}
+            f['value'] = {'max': -minimum} if stat in negated else {'min': minimum}
         filters.append(f)
     type_f = {'rarity': {'option': item['rarity'].lower()}}
     # Magic item names include prefix/suffix (not valid trade2 base types); search by category when known.
-    use_base = (opts.get('match_base', True) and item['rarity'] != 'Magic') or not item.get('category')
+    base_known = item['rarity'] != 'Magic' or item.get('magic_base')
+    use_base = (opts.get('match_base', True) and base_known) or not item.get('category')
     q = dict(status={'option': status}, stats=[dict(type='and', filters=filters)])
     if item['rarity'] == 'Unique':
         u_type = unique_base_for(item['name'], item['base'])
@@ -2627,6 +2673,9 @@ def trade_rows(item, league, status, bounds, opts=None):
     if item['rarity'] == 'Unique':
         q['name'] = _norm_name(item['name'])
     _sanitize_query_type(q, category=item.get('category'))
+    has_category = 'category' in (q['filters'].get('type_filters') or {}).get('filters', {})
+    if not (q.get('type') or q.get('name') or has_category):
+        raise ValueError(f"{item['name']} is not in the trade item list, so it can't be priced.")
     search_url = TRADE + 'search/poe2/' + quote(league, safe='')
     retry_note = None
     try:

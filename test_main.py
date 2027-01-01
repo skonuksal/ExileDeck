@@ -1,6 +1,7 @@
 import asyncio
 import os
 import inspect
+import re
 import unittest, time, types
 from unittest.mock import patch
 import main
@@ -1597,6 +1598,176 @@ class Shield400AndWaystoneDispatchTests(unittest.TestCase):
         finally:
             main._KNOWN_TYPES_CACHE = [0.0, set()]
             main._KNOWN_UNIQUES_CACHE = [0.0, {}]
+
+
+class FlaskAndRelicTests(unittest.TestCase):
+    """Flasks, charms and relics; stat ids and wordings are taken from /data/stats and real listings."""
+    STATS = {'result': [
+        {'id': 'explicit', 'entries': [
+            {'id': 'explicit.amount', 'text': '#% increased Amount Recovered'},
+            {'id': 'explicit.instant', 'text': 'Instant Recovery'},
+            {'id': 'explicit.charges', 'text': '#% increased maximum Charges'},
+            {'id': 'explicit.per_use', 'text': '#% increased Charges per use'},
+            {'id': 'explicit.per_second', 'text': 'Gains # Charges per Second'},
+            {'id': 'explicit.life_used', 'text': 'Recover # Life when Used'},
+            {'id': 'explicit.duration_charm', 'text': '#% increased Duration (Charm)'},
+            {'id': 'explicit.duration_flask', 'text': '#% increased Duration (Flask)'},
+            {'id': 'explicit.movement', 'text': '#% increased Movement Speed'},
+            {'id': 'explicit.attr_req', 'text': '#% increased Attribute Requirements'},
+        ]},
+        {'id': 'implicit', 'entries': [
+            {'id': 'implicit.slow', 'text': 'Used when you are affected by a Slow'},
+        ]},
+        {'id': 'sanctum', 'entries': [
+            {'id': 'sanctum.movement', 'text': '#% increased Movement Speed'},
+            {'id': 'sanctum.honour_res', 'text': '#% to Honour Resistance'},
+            {'id': 'sanctum.all_res', 'text': '#% to All Resistances'},
+            {'id': 'sanctum.traps', 'text': 'Traps deal #% increased Damage'},
+            {'id': 'sanctum.dodge', 'text': '# metre to Dodge Roll distance'},
+        ]},
+    ]}
+    TYPES = {'Ultimate Life Flask', 'Life Flask', 'Ultimate Mana Flask', 'Silver Charm', 'Urn Relic', 'Gold Ring'}
+    LIFE_FLASK = (
+        'Item Class: Life Flasks\nRarity: Magic\nSeething Ultimate Life Flask of the Chemist\n--------\n'
+        'Recovers 460 Life over 3 Seconds\nConsumes 6 of 75 Charges on use\nCurrently has 75 Charges\n--------\n'
+        'Requires: Level 60\n--------\nItem Level: 83\n--------\n'
+        '{ Prefix Modifier "Seething" (Tier: 1) }\n50% reduced Amount Recovered\nInstant Recovery\n'
+        '{ Suffix Modifier "of the Chemist" (Tier: 1) }\n31(33-30)% reduced Charges per use\n--------\n'
+        'Right click to drink. Can only hold charges while in belt. Refill at Wells or by killing monsters.\n')
+    CHARM = (
+        'Item Class: Charms\nRarity: Magic\nSprouting Silver Charm of the Bountiful\n--------\n'
+        'Quality: +14% (augmented)\nLasts 3.40 (augmented) Seconds\n'
+        'Consumes 20 of 60 (augmented) Charges on use\nCurrently has 0 Charges\n'
+        'Your speed is unaffected by Slows\n--------\nRequires: Level 37\n--------\nItem Level: 80\n--------\n'
+        '{ Implicit Modifier }\nUsed when you are affected by a Slow \u2014 Unscalable Value\n--------\n'
+        '{ Prefix Modifier "Sprouting" (Tier: 5) \u2014 Charm, Life }\nRecover 106(96-130) Life when Used\n'
+        '{ Suffix Modifier "of the Bountiful" (Tier: 3) }\n51(47-54)% increased maximum Charges\n--------\n'
+        'Used automatically when condition is met. Can only hold charges while in belt. '
+        'Refill at Wells or by killing monsters.\n')
+    RELIC = (
+        'Item Class: Relics\nRarity: Magic\nSwift Urn Relic of Deserving\n--------\nItem Level: 80\n--------\n'
+        '{ Prefix Modifier "Swift" (Tier: 2) }\n6(5-6)% increased Movement Speed\n'
+        '{ Suffix Modifier "of Deserving" (Tier: 4) }\n+13(11-13)% to Honour Resistance\n--------\n'
+        'Place this item on the Relic Altar at the start of the Trial of the Sekhemas\n')
+
+    def setUp(self):
+        for target, kw in (('main.known_base_types', dict(return_value=self.TYPES)),
+                           ('main.known_unique_names', dict(return_value={})),
+                           ('main.load_stats', dict(wraps=main.load_stats)),
+                           ('main.leagues', dict(return_value=['Standard']))):
+            p = patch(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def parse(self, raw):
+        with patch('main.request', return_value=self.STATS):
+            return main.parse(raw)
+
+    def queries(self, raw, selected=None, auto=True):
+        # Plain item text: no affix headers and no roll ranges.
+        raw = re.sub(r'(?m)^\{.*\}\n|\(\d+-\d+\)', '', raw)
+        item = self.parse(raw)
+        sent = []
+        def request(url, body=None, ttl=300):
+            sent.append(body['query'])
+            return {'result': [], 'id': 'x', 'total': 0}
+        with patch('main.request', side_effect=request):
+            main.price(item, 'Standard', selected or [], auto=auto)
+        return sent
+
+    @staticmethod
+    def stat_values(query):
+        return {f['id']: f.get('value') for f in query['stats'][0]['filters']}
+
+    def test_trade_categories(self):
+        for item_class, category in (('Life Flasks', 'flask.life'), ('Mana Flasks', 'flask.mana'),
+                                     ('Charms', 'flask.charm'), ('Relics', 'sanctum.relic')):
+            with self.subTest(item_class):
+                item = self.parse(f'Item Class: {item_class}\nRarity: Magic\nUnknown Thing\n--------\nItem Level: 80\n')
+                self.assertEqual(item['category'], category)
+
+    def test_flask_mods_are_read_and_property_lines_ignored(self):
+        item = self.parse(self.LIFE_FLASK)
+        self.assertEqual([m['id'] for m in item['mods']],
+                         ['explicit.amount', 'explicit.instant', 'explicit.per_use'])
+        self.assertNotIn('unmatched', item)
+        self.assertEqual(item['base'], 'Ultimate Life Flask')
+        self.assertEqual(item['name'], 'Seething Ultimate Life Flask of the Chemist')
+
+    def test_flask_search_uses_base_and_all_mods(self):
+        q = self.queries(self.LIFE_FLASK)[0]
+        self.assertEqual(q['type'], 'Ultimate Life Flask')
+        self.assertEqual(self.stat_values(q), {
+            'explicit.amount': {'max': -40}, 'explicit.instant': None, 'explicit.per_use': {'max': -24}})
+
+    def test_flask_without_selected_mods_still_finds_only_flasks(self):
+        q = self.queries(self.LIFE_FLASK, {'mods': {}, 'match_base': True}, auto=False)[0]
+        self.assertEqual((q['type'], self.stat_values(q)), ('Ultimate Life Flask', {}))
+        q = self.queries(self.LIFE_FLASK, {'mods': {}, 'match_base': False}, auto=False)[0]
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'flask.life'})
+
+    def test_reduced_mod_keeps_custom_minimum(self):
+        q = self.queries(self.LIFE_FLASK, {'mods': {'explicit.per_use': 30}, 'match_base': False}, auto=False)[0]
+        self.assertEqual(self.stat_values(q), {'explicit.per_use': {'max': -30}})
+        self.assertNotIn('type', q)
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'flask.life'})
+
+    def test_charm_mods_and_trigger(self):
+        item = self.parse(self.CHARM)
+        self.assertEqual([m['id'] for m in item['mods']],
+                         ['implicit.slow', 'explicit.life_used', 'explicit.charges'])
+        self.assertNotIn('unmatched', item)
+        q = self.queries(self.CHARM)[0]
+        self.assertEqual(q['type'], 'Silver Charm')
+        self.assertEqual(self.stat_values(q), {'explicit.life_used': {'min': 84}, 'explicit.charges': {'min': 40}})
+
+    def test_duration_uses_the_stat_of_the_item_class(self):
+        for item_class, ident in (('Charms', 'explicit.duration_charm'), ('Mana Flasks', 'explicit.duration_flask')):
+            with self.subTest(item_class):
+                item = self.parse(f'Item Class: {item_class}\nRarity: Magic\nX\n--------\n40% increased Duration\n')
+                self.assertEqual([m['id'] for m in item['mods']], [ident])
+
+    def test_fractional_charges_per_second(self):
+        item = self.parse('Item Class: Mana Flasks\nRarity: Magic\nUltimate Mana Flask of the Sylvan\n--------\n'
+                          'Gains 0.25 Charges per Second\n')
+        self.assertEqual([(m['id'], m['min']) for m in item['mods']], [('explicit.per_second', 0.2)])
+
+    def test_relic_mods_use_the_sanctum_stats(self):
+        q = self.queries(self.RELIC)[0]
+        self.assertEqual(q['type'], 'Urn Relic')
+        self.assertEqual(self.stat_values(q), {'sanctum.movement': {'min': 4}, 'sanctum.honour_res': {'min': 10}})
+
+    def test_relic_wordings_that_differ_from_the_trade_site(self):
+        item = self.parse('Item Class: Relics\nRarity: Magic\nLimber Urn Relic of Eluding\n--------\n'
+                          'Traps deal 10(10-8)% reduced Damage\n+0.6(0.5-0.7) metres to Dodge Roll distance\n')
+        self.assertEqual([(m['id'], m['min'], m.get('negated', False)) for m in item['mods']],
+                         [('sanctum.traps', 8, True), ('sanctum.dodge', 0.48, False)])
+
+    def test_relic_resistance_is_not_a_gear_pseudo_total(self):
+        item = self.parse('Item Class: Relics\nRarity: Magic\nUrn Relic\n--------\n+5% to All Resistances\n')
+        self.assertEqual([m['id'] for m in item['mods']], ['sanctum.all_res'])
+        self.assertNotIn('extras', item)
+
+    def test_gear_does_not_use_sanctum_or_negated_stats(self):
+        item = self.parse('Item Class: Boots\nRarity: Rare\nA B\nC\n--------\n30% increased Movement Speed\n'
+                          '+10% to Honour Resistance\n20% reduced Attribute Requirements\n')
+        self.assertEqual([m['id'] for m in item['mods']], ['explicit.movement'])
+
+    def test_unknown_magic_base_falls_back_to_the_category(self):
+        q = self.queries(self.RELIC.replace('Urn Relic', 'New Relic'))[0]
+        self.assertNotIn('type', q)
+        self.assertEqual(q['filters']['type_filters']['filters']['category'], {'option': 'sanctum.relic'})
+
+    def test_search_stops_when_nothing_identifies_the_item(self):
+        gem = dict(main.parse('Item Class: Skill Gems\nRarity: Gem\nNo Such Gem\n--------\nLevel: 20\n'))
+        unknown = self.parse('Item Class: New Things\nRarity: Magic\nOdd Thing of Power\n--------\nItem Level: 80\n')
+        unique = self.parse('Item Class: Rings\nRarity: Unique\nNo Such Unique\nGold Ring\n--------\nItem Level: 80\n')
+        with patch('main.known_unique_names', return_value={'andvarius': 'Andvarius'}):
+            for item in (gem, unknown, unique):
+                with self.subTest(item['name']), patch('main.request') as req:
+                    with self.assertRaisesRegex(ValueError, 'not in the trade item list'):
+                        main.trade_rows(item, 'Standard', 'available', {})
+                    self.assertFalse([c for c in req.call_args_list if 'search' in c.args[0]])
 
 
 class ConfigurableRuneHotkeyTests(unittest.TestCase):

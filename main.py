@@ -1519,9 +1519,23 @@ def load_stats():
 
 ADV_RANGE = re.compile(r'\(([-+]?\d+(?:\.\d+)?)-([-+]?\d+(?:\.\d+)?)\)')
 
+ROLL_WITH_RANGE = re.compile(
+    r'(\d+(?:\.\d+)?)(?:\(([-+]?\d+(?:\.\d+)?)[-–]([-+]?\d+(?:\.\d+)?)\))?')
+
+
+def tier_floor(line):
+    """Lower end of the tier range for each number in an advanced mod line; a fixed number is its own lower end."""
+    return [_int_if_whole(min(float(v) for v in m if v)) for m in ROLL_WITH_RANGE.findall(line)]
+
+
+def has_tier_min(item):
+    return any('tier_min' in m for m in item['mods'])
+
 
 def parse_mods(parts, by_kind, item_class=''):
     mods = []
+    # Only advanced descriptions show ranges, so only there a missing range means a fixed value.
+    advanced = any(line.strip().startswith('{') for section in parts[1:] for line in section.splitlines())
     unmatched = []
     seen_ids = set()
     for section in parts[1:]:
@@ -1603,6 +1617,11 @@ def parse_mods(parts, by_kind, item_class=''):
                             mod['hi'] = _int_if_whole(float(range_m.group(2)))
                     if adv_ranges:
                         mod['adv'] = [[_int_if_whole(a), _int_if_whole(b)] for a, b in adv_ranges]
+                    low = tier_floor(line) if advanced and roll is not None else []
+                    if len(low) == hashes and sum(low) > 0:
+                        if is_range_mod(mod):
+                            mod['tier_range'] = low
+                        mod['tier_min'] = low[0] if hashes == 1 else math.floor(sum(low) / 2.0 + 1e-9)
                     if pending_tier is not None:
                         mod['tier'] = pending_tier
                     if pending_affix:
@@ -1776,6 +1795,30 @@ def pseudo_mods(mods, allow_single=False):
             out.append(_extra(f'+{_num(total)} total maximum Mana', PSEUDO_IDS['mana'], total, 'pseudo',
                               [m['id'] for m in mana + int_sources], False, group='mana'))
     return out
+
+
+def add_pseudo_tier_min(extras, mods):
+    """Tier minimum of a pseudo total: the same total built from the lower ends of its sources."""
+    lowered = [dict(m, roll=m['tier_min'], label=re.sub(r'\d+(?:\.\d+)?', str(m['tier_min']), m['label'], count=1))
+               for m in mods if 'tier_min' in m]
+    totals = {e['id']: e['roll'] for e in pseudo_mods(lowered, allow_single=True)}
+    for e in extras:
+        if e['id'] in totals:
+            e['tier_min'] = totals[e['id']]
+
+
+def raise_tier_min(item):
+    """Wide tiers can start below 80% of the roll; never search lower than that."""
+    for m in item['mods']:
+        if 'tier_min' not in m:
+            continue
+        percent_min = range_query_min(m['lo'], m['hi'], 80) if is_range_mod(m) else m['min']
+        if percent_min is not None and percent_min > m['tier_min']:
+            m['tier_min'] = percent_min
+            m.pop('tier_range', None)
+    for e in item.get('extras') or []:
+        if 'tier_min' in e:
+            e['tier_min'] = max(e['tier_min'], e['min'])
 
 
 def _damage_average(text):
@@ -2160,6 +2203,11 @@ def parse(raw):
                         item['unmatched'] = unmatched
             except ValueError:
                 pass
+    if rarity not in ('Rare', 'Magic'):
+        # The lower end of a unique's range is its worst possible roll, so it would not filter anything.
+        for m in item['mods']:
+            m.pop('tier_min', None)
+            m.pop('tier_range', None)
     if rarity == 'Unique' and not unidentified_unique:
         item['mods'], advanced = unique_variable_mods(item['mods'])
         if advanced:
@@ -2171,8 +2219,11 @@ def parse(raw):
     if rarity in ('Rare', 'Magic', 'Unique', 'Normal') and item_class:
         item['item_class'] = item_class
         extras = ([] if unidentified_unique else pseudo_mods(item['mods'], allow_single=rarity in ('Rare', 'Magic'))) + property_filters(item, raw, item_class)
+        if has_tier_min(item):
+            add_pseudo_tier_min(extras, item['mods'])
         if extras:
             item['extras'] = extras
+    raise_tier_min(item)  # after the pseudo totals, which add up the plain lower ends
     return item
 
 
@@ -2296,7 +2347,7 @@ def parse_options(selected):
             mod_ids = list(mods) if isinstance(mods, (list, tuple, set)) else []
             custom_mins = None
         percent = selected.get('percent', 80)
-        if not isinstance(percent, (int, float)) or percent < 0 or percent > 100:
+        if percent != 'tier' and (not isinstance(percent, (int, float)) or percent < 0 or percent > 100):
             percent = 80
         status = 'any' if selected.get('status') == 'any' else 'available'
         corrupted = selected.get('corrupted', 'any')
@@ -2306,7 +2357,8 @@ def parse_options(selected):
             mod_ids=mod_ids,
             custom_mins=custom_mins,
             unique=selected.get('unique') if isinstance(selected.get('unique'), str) else None,
-            percent=int(percent),
+            percent=percent if percent == 'tier' else int(percent),
+            tier_default=selected.get('tier_default') is not False,
             match_base=selected.get('match_base'),
             use_ilvl=bool(selected.get('use_ilvl', False)),
             corrupted=corrupted,
@@ -2322,6 +2374,7 @@ def parse_options(selected):
         custom_mins=None,
         unique=None,
         percent=80,
+        tier_default=True,
         match_base=None,
         use_ilvl=False,
         corrupted='any',
@@ -2343,7 +2396,7 @@ def extra_roll(e, opts):
     return e.get('current', e.get('roll'))
 
 
-def extra_bounds(item, opts, auto, percent):
+def extra_bounds(item, opts, auto, percent, use_tier=False):
     """Selected pseudo/property filters -> {id: minimum}."""
     extras = item.get('extras') or []
     by_id = {e['id']: e for e in extras}
@@ -2370,6 +2423,8 @@ def extra_bounds(item, opts, auto, percent):
             out[ident] = custom
         elif e['id'] == EQUIP_IDS['sockets']:
             out[ident] = roll
+        elif use_tier and 'tier_min' in e:
+            out[ident] = e['tier_min']
         elif percent == 80 and roll == e.get('roll'):
             out[ident] = e['min']
         else:
@@ -2393,7 +2448,8 @@ def plans(item, selected, auto):
             mods = []
         candidates = []
         if is_rare_or_magic and mods:
-            candidates.append((mods, 80, 'available'))
+            start = 'tier' if opts['tier_default'] and has_tier_min(item) else 80
+            candidates.append((mods, start, 'available'))
             if len(mods) > 1:
                 candidates.append(([min(mods, key=mod_rank)], 60, 'available'))
             else:
@@ -2411,8 +2467,11 @@ def plans(item, selected, auto):
     seen = set()
     extras_by_id = {e['id']: e for e in item.get('extras') or []}
     for chosen, percent, status in candidates:
+        use_tier = percent == 'tier' and has_tier_min(item)
+        if percent == 'tier':
+            percent = 80  # for everything without a tier, such as item properties
         bounds = {}
-        extra_sel = extra_bounds(item, opts, auto, percent)
+        extra_sel = extra_bounds(item, opts, auto, percent, use_tier)
         if not auto and opts['custom_mins'] is not None:
             for ident in opts['mod_ids']:
                 if ident in extras_by_id and ident not in extra_sel:
@@ -2432,6 +2491,8 @@ def plans(item, selected, auto):
         for m in chosen:
             if not auto and opts['custom_mins'] is not None and m['id'] in opts['custom_mins']:
                 bounds[m['id']] = opts['custom_mins'][m['id']]
+            elif use_tier and 'tier_min' in m:
+                bounds[m['id']] = m['tier_min']
             elif m.get('variable'):
                 bounds[m['id']] = unique_range_min(m.get('roll'), m['roll_lo'], m['roll_hi'], percent)
             elif is_range_mod(m):
@@ -2455,7 +2516,7 @@ def plans(item, selected, auto):
         seen.add(key)
         if is_rare_or_magic:
             if bounds:
-                pct_txt = f" · {percent}%" if percent > 0 else ""
+                pct_txt = " · Tier min" if use_tier else f" · {percent}%" if percent > 0 else ""
                 match = f"{len(bounds)} mod{'s' if len(bounds) > 1 else ''}{pct_txt}"
             else:
                 match = "Base only" if use_base else f"Any {item.get('category_label', item['base'])}"
@@ -2468,7 +2529,8 @@ def plans(item, selected, auto):
                 match = "Same base"
         if status == 'any':
             match = "Offline possible · " + match
-        step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status, percent=percent,
+        step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status,
+                         percent='tier' if use_tier else percent,
                          pseudo=opts.get('pseudo', True), potential_quality=opts.get('potential_quality', True),
                          potential_sockets=opts.get('potential_sockets', False))
         yield status, bounds, match, step_opts
@@ -2690,7 +2752,10 @@ def format_mod_bound(mod, minimum):
         return mod['label']
     if mod['label'].count('#') == 0 and len(re.findall(r'\d+(?:\.\d+)?', mod['label'])) >= 2 and ' to ' in mod['label'].lower():
         if is_range_mod(mod):
-            a, b = scaled_range(mod['lo'], mod['hi'], range_scale_for_min(mod['lo'], mod['hi'], minimum))
+            if mod.get('tier_range') and minimum == mod['tier_min']:
+                a, b = mod['tier_range']
+            else:
+                a, b = scaled_range(mod['lo'], mod['hi'], range_scale_for_min(mod['lo'], mod['hi'], minimum))
             return f"{mod['label']} · min {a} to {b} (avg ≥ {minimum})"
         return f"Avg ≥ {minimum} · {mod['label']}"
     text = 'Min ' + re.sub(r'\d+(?:\.\d+)?', str(minimum), mod['label'], count=1)

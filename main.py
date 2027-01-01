@@ -1627,7 +1627,7 @@ WEAPON_CLASSES = ('Bows', 'Crossbows', 'Wands', 'Staves', 'Quarterstaves', 'Scep
 # Normal augment sockets an unmodified item of this class can reach (Artificer's Orb).
 MAX_SOCKETS = {
     'Body Armours': 2, 'Bows': 2, 'Crossbows': 2, 'Staves': 2, 'Quarterstaves': 2,
-    'Two Hand Maces': 2, 'Two Hand Swords': 2, 'Two Hand Axes': 2,
+    'Two Hand Maces': 2, 'Two Hand Swords': 2, 'Two Hand Axes': 2, 'Talismans': 2,
     'Helmets': 1, 'Gloves': 1, 'Boots': 1, 'Shields': 1, 'Tower Shields': 1, 'Crest Shields': 1, 'Targes': 1, 'Bucklers': 1, 'Foci': 1,
     'One Hand Maces': 1, 'One Hand Swords': 1, 'One Hand Axes': 1, 'Claws': 1,
     'Daggers': 1, 'Spears': 1, 'Flails': 1, 'Wands': 1, 'Sceptres': 1,
@@ -1638,6 +1638,7 @@ UNIQUE_SOCKETS = {
     "Mahuxotl's Machination": 2,
 }
 TARGET_QUALITY = 20
+QUALITY_ID = 'type.quality'
 
 PSEUDO_IDS = {
     'ele_res': 'pseudo.pseudo_total_elemental_resistance',
@@ -1894,13 +1895,25 @@ def property_filters(item, raw, item_class):
     sockets = props.get('sockets', 0)
     top = max_sockets(item_class, item.get('name', ''), item.get('base', ''))
     potential = max(sockets, top) if modifiable else sockets
+    # Above the normal limits: an Exceptional base, or a socket / quality gained by corruption.
+    # An unidentified unique may have more sockets of its own, so its count says nothing.
+    extra_socket = item_class in MAX_SOCKETS and sockets > top and not item.get('unidentified')
+    overquality = item_class in ARMOUR_CLASSES + WEAPON_CLASSES and quality > TARGET_QUALITY
+    if extra_socket or overquality:
+        item['exceptional'] = ([f'{sockets} sockets'] if extra_socket else []) + \
+                              ([f'{quality}% quality'] if overquality else [])
     if item_class in MAX_SOCKETS or sockets:
         if potential > 0 or sockets > 0:
             out.append(_extra(f'Augment Sockets: {sockets}', EQUIP_IDS['sockets'], sockets, 'property',
-                              default=False, current=sockets, potential=potential, scales=False,
-                              potential_default=potential > sockets))
+                              default=extra_socket, current=sockets, potential=potential, scales=False,
+                              potential_default=potential > sockets, exceptional=extra_socket))
             item['sockets'] = sockets
             item['potential_sockets'] = potential
+    if overquality:
+        # Off on rares: their defences and DPS already include the quality.
+        out.append(_extra(f'Quality: {quality}%', QUALITY_ID, quality, 'property',
+                          default=item['rarity'] != 'Rare', current=quality, potential=quality, scales=False,
+                          exact=True, exceptional=True))
     item['quality_potential'] = bool(q20 and any(p.get('scales') and p['potential'] != p['current'] for p in out))
     return out
 
@@ -2354,7 +2367,7 @@ def extra_bounds(item, opts, auto, percent):
                 if opts.get('pseudo', True) and e.get('default'):
                     chosen[e['id']] = None
             elif e['id'] == EQUIP_IDS['sockets']:
-                if opts.get('potential_sockets') and e.get('potential', 0) > 0:
+                if e.get('default') or (opts.get('potential_sockets') and e.get('potential', 0) > 0):
                     chosen[e['id']] = None
             elif e.get('default'):
                 chosen[e['id']] = None
@@ -2368,7 +2381,7 @@ def extra_bounds(item, opts, auto, percent):
         roll = extra_roll(e, opts)
         if custom is not None and not auto:
             out[ident] = custom
-        elif e['id'] == EQUIP_IDS['sockets']:
+        elif e['id'] == EQUIP_IDS['sockets'] or e.get('exact'):
             out[ident] = roll
         elif percent == 80 and roll == e.get('roll'):
             out[ident] = e['min']
@@ -2448,7 +2461,11 @@ def plans(item, selected, auto):
         else:
             use_base = True
         use_ilvl = False if auto else (opts['use_ilvl'] and bool(item.get('ilvl')))
-        corrupted = 'any' if auto else opts['corrupted']
+        if auto:
+            # A corrupted item can no longer be crafted on, so it does not price a clean exceptional one.
+            corrupted = 'false' if item.get('exceptional') and not item.get('corrupted') else 'any'
+        else:
+            corrupted = opts['corrupted']
         key = (status, use_base, use_ilvl, corrupted, tuple(sorted((k, v) for k, v in bounds.items())))
         if key in seen:
             continue
@@ -2465,7 +2482,7 @@ def plans(item, selected, auto):
             if item['rarity'] == 'Unique':
                 match = f"Unique · {len(bounds)} mod{'s' if len(bounds) > 1 else ''}" if bounds else 'Same unique'
             else:
-                match = "Same base"
+                match = "Exceptional base" if any(extras_by_id.get(i, {}).get('exceptional') for i in bounds) else "Same base"
         if status == 'any':
             match = "Offline possible · " + match
         step_opts = dict(match_base=use_base, use_ilvl=use_ilvl, corrupted=corrupted, status=status, percent=percent,
@@ -2517,6 +2534,8 @@ def summarize_listed_item(it):
         out['ilvl'] = it['ilvl']
     if it.get('corrupted'):
         out['corrupted'] = True
+    if it.get('sockets'):
+        out['sockets'] = len(it['sockets'])
     if props:
         out['props'] = props
     implicits = [s for s in (_format_trade_mod(m) for m in (it.get('implicitMods') or [])) if s][:3]
@@ -2595,6 +2614,8 @@ def trade_rows(item, league, status, bounds, opts=None):
     filters = []
     equipment = {}
     for stat, minimum in bounds.items():
+        if stat == QUALITY_ID:
+            continue
         if stat.startswith('equipment.'):
             if minimum is not None and minimum > 0:
                 equipment[stat.split('.', 1)[1]] = {'min': minimum}
@@ -2615,6 +2636,8 @@ def trade_rows(item, league, status, bounds, opts=None):
         q['type'] = _norm_name(item['base'])
     else:
         type_f['category'] = {'option': item['category']}
+    if bounds.get(QUALITY_ID):
+        type_f['quality'] = {'min': bounds[QUALITY_ID]}
     if opts.get('use_ilvl') and item.get('ilvl'):
         type_f['ilvl'] = {'min': item['ilvl']}
     q['filters'] = {'type_filters': {'filters': type_f}}

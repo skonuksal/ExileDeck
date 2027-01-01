@@ -22,7 +22,7 @@ import {isRangeMod,rangeQueryMin,rangeScaleForMin,nudgeScale,rangeText,scaledRan
 import {FaCoins} from "react-icons/fa";
 
 type Mod={id:string,label:string,roll:number|null,min:number|null,kind?:string,tier?:number,affix?:string,lo?:number,hi?:number,variable?:boolean,roll_lo?:number,roll_hi?:number,range_text?:string};
-type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean};
+type Extra={id:string,label:string,roll:number|null,min:number|null,kind:"pseudo"|"property",sources?:string[],default?:boolean,group?:string,current?:number,potential?:number,scales?:boolean,exact?:boolean,exceptional?:boolean};
 type Gear={name:string,base:string,rarity:string,category?:string,category_label?:string,ilvl?:number,corrupted?:boolean,mods:Mod[],unmatched?:string[],extras?:Extra[],quality?:number,quality_potential?:boolean,sockets?:number,potential_sockets?:number,unidentified?:boolean,advanced?:boolean,stack?:number,stack_max?:number};
 type ExtraOpts={pseudo:boolean,potential_quality:boolean,potential_sockets:boolean};
 type Coin={code:string,name:string,icon?:string,icon_path?:string};
@@ -34,6 +34,7 @@ type Listing=Coin & {
   base?:string,
   ilvl?:number,
   corrupted?:boolean,
+  sockets?:number,
   props?:string[],
   implicits?:string[],
   runes?:string[],
@@ -184,7 +185,7 @@ function extraLabel(e:Extra,o:ExtraOpts){
   }
   const name=e.label.split(":")[0];
   const at20=o.potential_quality && e.scales && roll!==e.current;
-  return `${name}: ${roll}${at20?` (at 20% quality, now ${e.current})`:""}`;
+  return e.exact?e.label:`${name}: ${roll}${at20?` (at 20% quality, now ${e.current})`:""}`;
 }
 
 function hasPseudo(item:Gear){return !!item.extras?.some(e=>e.kind==="pseudo")}
@@ -498,7 +499,7 @@ function PriceOverlayModal({
   }
 
   function extraMin(e:Extra,o:ExtraOpts,pct:number){
-    if(e.id===SOCKET_ID)return extraRoll(e,o);
+    if(e.id===SOCKET_ID||e.exact)return extraRoll(e,o);
     return calcMin(extraRoll(e,o),pct);
   }
 
@@ -515,7 +516,7 @@ function PriceOverlayModal({
   function nudgeExtra(e:Extra,dir:-1|1){
     const roll=extraRoll(e,extraOpts);
     if(roll===null||e.id===SOCKET_ID)return;
-    const step=stepSize(roll);
+    const step=e.exact?1:stepSize(roll);
     setSelectedExtras(prev=>{
       const cur=prev[e.id];
       const base=cur===null||cur===undefined ? (calcMin(roll,80) ?? roll) : cur;
@@ -927,6 +928,7 @@ function PriceOverlayModal({
               <div style={{fontSize:10,color:"#9bb4c4",marginBottom:3}}>
                 {l.base && l.base!==l.item_name ? l.base : ""}
                 {l.ilvl ? `${l.base && l.base!==l.item_name ? " · " : ""}iLvl ${l.ilvl}` : ""}
+                {l.sockets ? ` · ${l.sockets} ${l.sockets===1?"socket":"sockets"}` : ""}
                 {l.corrupted ? " · CORRUPTED" : ""}
                 {l.age ? ` · ${l.age} ago` : ""}
               </div>
@@ -1001,7 +1003,7 @@ function PriceOverlayModal({
                 }}
               >
                 <span style={{color:isOn?"#64d5bd":"#5a7282",fontWeight:700,marginRight:5}}>{isOn?"☑":"☐"}</span>
-                <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{e.kind==="pseudo"?"[PSEUDO]":"[PROP]"}</span>
+                <span style={{color:isOn?"#ffd487":"#6d8291",marginRight:4}}>{e.kind==="pseudo"?"[PSEUDO]":e.exceptional?"[EXCEPTIONAL]":"[PROP]"}</span>
                 <span>{extraLabel(e,extraOpts)}</span>
               </DialogButton>
               {isOn && roll!==null && e.id!==SOCKET_ID && <>

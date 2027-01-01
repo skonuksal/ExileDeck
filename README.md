@@ -45,6 +45,7 @@ Hover an item in Path of Exile 2 and press your **`F9`** grip button:
 - **B**: Close overlay and return straight to the game.
 - **Uniques**: with advanced item info (hold the advanced-description key while copying), unique mods that can roll are shown with their range, e.g. `56% increased Energy Shield (50–70)`, and fixed rolls are hidden. The default minimum is the Min % of the roll's position inside its range, and **Auto** includes the notable variable rolls. Without advanced info the unique is searched by name as before.
 - **Unidentified uniques**: the uniques that use this base are listed in the overlay; pick one with the controller to price it. If only one unique uses the base, it is picked automatically.
+- **Exceptional items**: an item with more augment sockets than its class normally has (e.g. 3 on a body armour), or a weapon or armour above 20% quality, is marked `[EXCEPTIONAL]`. **Auto** then searches for at least that many sockets or that quality, and leaves corrupted listings out if your item is not corrupted. On rares the quality filter is off by default. An inspected listing shows its socket count.
 - **Block, Critical Hit Chance, Attacks per Second, Spirit, Runic Ward** are offered as property filters, in the same rows as Armour and DPS (off by default).
 - **Likely price fixed**: a warning appears when most of the lowest listings are priced in unusual currencies. Listings from the same seller at the same price are merged into one row with a `×N` count.
 

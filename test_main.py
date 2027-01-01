@@ -619,6 +619,93 @@ class FeedbackTests(_NoLiveItems):
         self.assertNotIn('pseudo.pseudo_total_elemental_resistance', ids)
 
 
+class ExceptionalItemTests(_NoLiveItems):
+    """Items above the normal socket count or above 20% quality."""
+
+    def gear(self, item_class, base, sockets=0, quality=0, rarity='Normal', corrupted=False):
+        name = base if rarity in ('Normal', 'Magic') else f'Doom Shell\n{base}'
+        raw = f'Item Class: {item_class}\nRarity: {rarity}\n{name}\n--------\n'
+        if quality:
+            raw += f'Quality: +{quality}% (augmented)\n'
+        raw += 'Armour: 300\n--------\n'
+        if sockets:
+            raw += 'Sockets: ' + 'S ' * sockets + '\n--------\n'
+        raw += 'Item Level: 80\n'
+        return raw + ('--------\nCorrupted\n' if corrupted else '')
+
+    def auto(self, raw, selected=(), auto=True):
+        with patch('main.request', return_value=STATS_FIXTURE):
+            item = main.parse(raw)
+        with patch('main.leagues', return_value=['Standard']), \
+             patch('main.request', side_effect=trade_reply()) as req:
+            res = main.price(item, 'Standard', selected if selected else [], auto=auto)
+        self.assertEqual(req.call_count, 2)  # one search, one fetch
+        f = req.call_args_list[0].args[1]['query']['filters']
+        return dict(item=item, res=res,
+                    sockets=f.get('equipment_filters', {}).get('filters', {}).get('rune_sockets'),
+                    quality=f['type_filters']['filters'].get('quality'),
+                    corrupted=f.get('misc_filters', {}).get('filters', {}).get('corrupted'))
+
+    def test_extra_socket_is_searched(self):
+        for item_class, normal in (('Body Armours', 2), ('Two Hand Maces', 2), ('Talismans', 2),
+                                   ('Boots', 1), ('Foci', 1), ('Wands', 1)):
+            with self.subTest(item_class=item_class):
+                got = self.auto(self.gear(item_class, 'Exceptional Test Base', normal + 1))
+                self.assertEqual(got['item']['exceptional'], [f'{normal + 1} sockets'])
+                self.assertEqual(got['sockets'], {'min': normal + 1})
+                self.assertIsNone(got['quality'])
+                self.assertEqual(got['res']['match'], 'Exceptional base')
+                plain = self.auto(self.gear(item_class, 'Test Base', normal))
+                self.assertNotIn('exceptional', plain['item'])
+                self.assertIsNone(plain['sockets'])
+                self.assertIsNone(plain['corrupted'])
+                self.assertEqual(plain['res']['match'], 'Same base')
+
+    def test_overquality_is_searched_with_its_exact_value(self):
+        got = self.auto(self.gear('Body Armours', 'Exceptional Soldier Cuirass', 2, 27))
+        self.assertEqual(got['item']['exceptional'], ['27% quality'])
+        self.assertEqual(got['quality'], {'min': 27})
+        self.assertIsNone(got['sockets'])
+        plain = self.auto(self.gear('Body Armours', 'Superior Soldier Cuirass', 2, 20))
+        self.assertNotIn('exceptional', plain['item'])
+        self.assertIsNone(plain['quality'])
+
+    def test_rare_searches_sockets_but_only_offers_overquality(self):
+        got = self.auto(self.gear('Body Armours', 'Soldier Cuirass', 3, 27, rarity='Rare'))
+        self.assertEqual(got['sockets'], {'min': 3})
+        self.assertIsNone(got['quality'])
+        opts = dict(mods=[], props={'type.quality': 25}, percent=80)
+        self.assertEqual(self.auto(self.gear('Body Armours', 'Soldier Cuirass', 3, 27, rarity='Rare'),
+                                   opts, auto=False)['quality'], {'min': 25})
+
+    def test_corrupted_listings_do_not_price_a_clean_exceptional_item(self):
+        clean = self.auto(self.gear('Boots', 'Exceptional Test Boots', 2))
+        self.assertEqual(clean['corrupted'], {'option': 'false'})
+        self.assertEqual(clean['res']['filters']['corrupted'], 'false')
+        corrupted = self.auto(self.gear('Boots', 'Test Boots', 2, corrupted=True))
+        self.assertEqual(corrupted['sockets'], {'min': 2})
+        self.assertIsNone(corrupted['corrupted'])
+
+    def test_listing_shows_its_socket_count(self):
+        # Shape of a fetched listing; filled sockets name their augment type.
+        item = {'baseType': 'Arcane Raiment', 'sockets': [
+            {'group': 0, 'type': 'rune'}, {'group': 1, 'type': 'rune', 'item': 'rune'}, {'group': 2, 'type': 'rune'}]}
+        self.assertEqual(main.summarize_listed_item(item)['sockets'], 3)
+        for sockets in ([], None):
+            self.assertNotIn('sockets', main.summarize_listed_item({'baseType': 'Gold Ring', 'sockets': sockets}))
+
+    def test_unique_socket_counts_and_jewellery_are_not_exceptional(self):
+        cases = (
+            'Item Class: Body Armours\nRarity: Unique\nMorior Invictus\nGrand Regalia\n--------\nSockets: S S S S\n',
+            'Item Class: Helmets\nRarity: Unique\nTest Helmet\n--------\nSockets: S S S S\n--------\nUnidentified\n',
+            'Item Class: Rings\nRarity: Rare\nDoom Loop\nGrasping Ring\n--------\n'
+            'Quality (Life Modifiers): +40% (augmented)\n--------\nSockets: S\n',
+        )
+        for raw in cases:
+            with self.subTest(raw=raw), patch('main.request', return_value=STATS_FIXTURE):
+                self.assertNotIn('exceptional', main.parse(raw))
+
+
 class IdleMemoryTests(unittest.TestCase):
     def test_release_after_idle(self):
         main.cache[('u', 'null')] = (1e18, {'result': []})

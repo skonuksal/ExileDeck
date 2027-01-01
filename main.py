@@ -2505,9 +2505,9 @@ def summarize_listed_item(it):
         if pname and vals and isinstance(vals[0], list) and vals[0]:
             v = str(vals[0][0]).strip()
             if v and any(k in pname for k in ('Armour', 'Evasion', 'Energy Shield', 'Spirit', 'Damage', 'Critical', 'Attacks', 'Block', 'Quality', 'Level')):
-                props.append(f"{pname}: {v}")
-        if len(props) >= 4:
-            break
+                # Four values keep the card compact; attack speed comes last and is always kept.
+                if len(props) < 4 or pname == 'Attacks per Second':
+                    props.append(f"{pname}: {v}")
     out = {}
     if name:
         out['item_name'] = name

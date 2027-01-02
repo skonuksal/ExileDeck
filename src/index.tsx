@@ -511,6 +511,9 @@ function PriceOverlayModal({
     }
   }
   const activeIds=[...Object.keys(selectedMods).filter(id=>!coveredSources.has(id)),...Object.keys(selectedExtras)];
+  // activeIds also holds item properties, so the modifier list needs its own count.
+  const activeMods=item.mods.filter(m=>!coveredSources.has(m.id) && Object.prototype.hasOwnProperty.call(selectedMods,m.id));
+  const allModsOn=item.mods.every(m=>coveredSources.has(m.id) || activeMods.includes(m));
   const isGear=item.rarity!=="Currency" && item.rarity!=="Gem";
 
   function applyPercent(nextPct:Percent){
@@ -880,10 +883,10 @@ function PriceOverlayModal({
         {!!item.mods.length && <DialogButton
           className="exiledeck-btn exiledeck-chip"
           disabled={busy}
-          onClick={()=>selectAll(activeIds.length!==item.mods.length)}
+          onClick={()=>selectAll(!allModsOn)}
           style={chipStyle(false)}
         >
-          {activeIds.length===item.mods.length?"None":"All"}
+          {allModsOn?"None":"All"}
         </DialogButton>}
         <DialogButton className="exiledeck-btn exiledeck-chip" onClick={closeModal} style={chipStyle(false)}>✕ B</DialogButton>
         <TradeLinkButton search={result.search} onOpenBrowser={closePriceOverlay} disabled={busy} className="exiledeck-btn exiledeck-chip" style={{...chipStyle(false),marginLeft:"auto"}}/>
@@ -1117,7 +1120,7 @@ function PriceOverlayModal({
             </Focusable>;
           })}
           <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:"#78decc",fontWeight:600,marginBottom:4,marginTop:extras.length?6:0}}>
-            <span>MODIFIERS ({activeIds.length} / {item.mods.length} ON)</span>
+            <span>MODIFIERS ({activeMods.length} / {item.mods.length} ON)</span>
             <span style={{color:"#8fa9ba",fontWeight:400}}>← listings · A toggle</span>
           </div>
           {!item.mods.length && <div style={{fontSize:12,color:"#9bb4c4",padding:"6px 0"}}>

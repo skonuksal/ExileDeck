@@ -14,6 +14,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from statistics import median
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -160,11 +161,19 @@ def _save_rate_state():
     now = time.time()
     data = {host: until for host, until in wait_until.items() if until > now}
     data['hits'] = {f'{label}|{period}': hits for (label, period), hits in trade_hits.items()}
+    data['rules'] = trade_rules
     try:
-        with open(_rate_file(), 'w', encoding='utf-8') as f:
+        path = _rate_file()
+        with open(path + '.tmp', 'w', encoding='utf-8') as f:
             json.dump(data, f)
+        os.replace(path + '.tmp', path)
     except OSError:
         pass
+
+
+def _valid_trade_group(label):
+    base, sep, kind = label.partition('@')
+    return base in TRADE_RULES and (not sep or bool(re.fullmatch(r'[a-z0-9_-]+', kind)))
 
 
 def _load_rate_state():
@@ -181,12 +190,18 @@ def _load_rate_state():
         return
     now = time.time()
     for host, until in data.items():
-        if isinstance(until, (int, float)) and now < until < now + 21600:
+        if isinstance(until, (int, float)) and math.isfinite(until) and now < until:
             wait_until[host] = until
+    saved_rules = data.get('rules')
+    for label, rules in (saved_rules.items() if isinstance(saved_rules, dict) else ()):
+        if (_valid_trade_group(label) and isinstance(rules, list) and rules
+                and all(isinstance(r, list) and len(r) == 3 and all(type(v) is int for v in r)
+                        and r[0] > 0 and r[1] > 0 and r[2] >= 0 for r in rules)):
+            trade_rules[label] = [tuple(r) for r in rules]
     saved = data.get('hits')
     for key, hits in (saved.items() if isinstance(saved, dict) else ()):
         label, _, period = key.partition('|')
-        if label in TRADE_RULES and period.isdigit() and isinstance(hits, list):
+        if _valid_trade_group(label) and period.isdigit() and isinstance(hits, list):
             trade_hits[(label, int(period))] = [
                 h for h in hits if isinstance(h, list) and len(h) == 2 and isinstance(h[0], (int, float))]
 
@@ -206,11 +221,18 @@ def _recent_hits(label, period):
     return hits
 
 
-def trade_delay(label):
+TRADE_SEARCH_GAP = 1.0  # Minimum seconds between searches, including automatic retries.
+
+
+def _trade_groups(label):
+    return [label] + sorted(k for k in trade_rules if k.startswith(label + '@'))
+
+
+def _group_delay(label):
     """Seconds until the next request fits into every window. The last free request stays unused."""
     now = time.time()
     delay = 0.0
-    for most, period, lock_seconds in trade_rules.get(label) or TRADE_RULES[label]:
+    for most, period, lock_seconds in trade_rules.get(label) or TRADE_RULES.get(label, []):
         hits = _recent_hits(label, period)
         room = max(1, most - 1)
         if len(hits) < room:
@@ -226,38 +248,105 @@ def trade_delay(label):
     return delay
 
 
+def trade_delay(label):
+    delay = max([0.0] + [_group_delay(group) for group in _trade_groups(label)])
+    if label == 'Search':
+        own = [t for (group, _), hits in trade_hits.items()
+               if group == 'Search' or group.startswith('Search@')
+               for t, mine in hits if mine]
+        if own:
+            delay = max(delay, max(own) + TRADE_SEARCH_GAP - time.time())
+    return delay
+
+
 def pace_trade(label):
     """Wait briefly, or refuse the request, before it would exceed a trade limit."""
     delay = trade_delay(label)
+    if label == 'Search':
+        # Do not spend a search when its listings cannot be loaded afterwards.
+        listings = trade_delay('Listings')
+        if listings > 2.5:
+            delay = max(delay, listings)
     if delay > 2.5:
         raise ValueError(f"ExileDeck pause · Trade limit almost reached. Retry in {wait_text(delay)}.")
     if delay > 0:
         time.sleep(delay)
-    for _, period, _ in trade_rules.get(label) or TRADE_RULES[label]:
-        _recent_hits(label, period).append([time.time(), 1])
+    for group in _trade_groups(label):
+        periods = {period for _, period, _ in trade_rules.get(group) or TRADE_RULES.get(group, [])}
+        for period in sorted(periods):
+            _recent_hits(group, period).append([time.time(), 1])
+    _save_rate_state()
+
+
+def _trade_rule_kinds(norm):
+    kinds = {'ip'}
+    for kind in str(norm.get('x-rate-limit-rules', '')).lower().split(','):
+        kind = kind.strip()
+        if re.fullmatch(r'[a-z0-9_-]+', kind):
+            kinds.add(kind)
+    for key in norm:
+        m = re.fullmatch(r'x-rate-limit-([a-z0-9_-]+)-state', key)
+        if m:
+            kinds.add(m.group(1))
+    return sorted(kinds)
 
 
 def update_ggg_limits(label, headers):
-    """Take over GGG's current limits and its request count, which includes other devices on this IP."""
-    norm = {k.lower(): v for k, v in headers.items()}
-    rules, counts = [], []
-    try:
-        for rule, state in zip(norm.get('x-rate-limit-ip', '').split(','), norm.get('x-rate-limit-ip-state', '').split(',')):
-            most, period, lock_seconds = (int(x) for x in rule.split(':'))
-            count, _, active = (int(x) for x in state.split(':'))
-            rules.append((most, period, lock_seconds))
-            counts.append(count)
+    """Take over all of GGG's current limits (IP, account, client) and their request counts."""
+    norm = {k.lower(): v for k, v in (headers or {}).items()}
+    for kind in _trade_rule_kinds(norm):
+        state_header = norm.get(f'x-rate-limit-{kind}-state', '')
+        if not state_header:
+            continue
+        states = []
+        for state in str(state_header).split(','):
+            try:
+                count, period, active = (int(x) for x in state.split(':'))
+            except ValueError:
+                continue
+            states.append((count, period, active))
             if active > 0:
                 wait_until['Trade'] = max(wait_until.get('Trade', 0), time.time() + active + 1)
-    except ValueError:
-        return
-    trade_rules[label] = rules
-    for (_, period, _), count in zip(rules, counts):
-        hits = _recent_hits(label, period)
-        if count < len(hits):
-            del hits[:len(hits) - count]
-        else:
-            hits += [[time.time(), 0] for _ in range(count - len(hits))]
+        if label not in TRADE_RULES:
+            continue
+        limits = str(norm.get(f'x-rate-limit-{kind}', '')).split(',')
+        rules, counts = [], []
+        by_period = {period: count for count, period, _ in states}
+        try:
+            for rule in limits:
+                most, period, lock_seconds = (int(x) for x in rule.split(':'))
+                if most <= 0 or period <= 0 or lock_seconds < 0 or period not in by_period:
+                    raise ValueError('Invalid rate-limit rule.')
+                rules.append((most, period, lock_seconds))
+                counts.append(by_period[period])
+        except ValueError:
+            continue
+        group = label if kind == 'ip' else f'{label}@{kind}'
+        trade_rules[group] = rules
+        for (_, period, _), count in zip(rules, counts):
+            hits = _recent_hits(group, period)
+            if count < len(hits):
+                del hits[:len(hits) - count]
+            else:
+                hits += [[time.time(), 0] for _ in range(count - len(hits))]
+
+
+def retry_after_seconds(headers):
+    retry = next((v for k, v in (headers or {}).items() if k.lower() == 'retry-after'), None)
+    if retry is not None:
+        try:
+            value = float(str(retry).strip())
+            if math.isfinite(value) and value >= 0:
+                return max(1, math.ceil(value))
+        except ValueError:
+            try:
+                date = parsedate_to_datetime(str(retry))
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                return max(1, math.ceil(date.timestamp() - time.time()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return 60
 
 
 def _disk_cache_path(label, url):
@@ -406,15 +495,16 @@ def request(url, body=None, ttl=300):
         e.close()
     except (URLError, OSError, HTTPException) as e:
         code, payload, headers = curl_fallback(req, label, network_error(e))
-    if label in TRADE_RULES:
+    if host == 'Trade':
         update_ggg_limits(label, headers)
-        _save_rate_state()
+        if label in TRADE_RULES or wait_until.get('Trade', 0) > time.time():
+            _save_rate_state()
     if code == 429:
         _last_http_diag['http_status'] = 429
         _last_http_diag['api_body'] = payload.decode('utf-8', 'replace')[:1200] if payload else ''
-        retry = next((v for k, v in headers.items() if k.lower() == 'retry-after'), '60')
-        delay = max(1,int(retry)) if str(retry).isdigit() else 60
-        wait_until[host] = time.time() + delay
+        # A shorter or missing Retry-After must never cut short a lock announced by another header.
+        wait_until[host] = max(wait_until.get(host, 0), time.time() + retry_after_seconds(headers))
+        delay = wait_until[host] - time.time()
         _save_rate_state()
         raise ValueError(f"{site} lock · HTTP 429 on {label}, too many requests. Retry in {wait_text(delay)}.")
     if code != 200:

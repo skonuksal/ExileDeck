@@ -2888,3 +2888,63 @@ class TradeRateLimitTests(unittest.TestCase):
     def test_wait_text(self):
         for seconds, text in ((0.2, '1s'), (59, '59s'), (89, '89s'), (90, '2 min ('), (1800, '30 min (')):
             self.assertTrue(main.wait_text(seconds).startswith(text), (seconds, main.wait_text(seconds)))
+
+    def test_429_never_shortens_an_announced_lock(self):
+        headers = {
+            'X-Rate-Limit-Ip': '5:10:60,30:300:1800',
+            'X-Rate-Limit-Ip-State': '1:10:0,31:300:1800',
+        }
+        error = main.HTTPError(main.TRADE, 429, 'slow down', headers, None)
+        with patch('main.urlopen', side_effect=error):
+            with self.assertRaisesRegex(ValueError, r'Trade site lock.*31 min'):
+                main.request(main.TRADE + 'search/poe2/L', {'query': 'lock'})
+        self.server.now += 120
+        self.forget()
+        with self.assertRaisesRegex(ValueError, 'Trade site lock'):
+            main.request(main.TRADE + 'search/poe2/L', {'query': 'later'})
+        self.assertEqual(self.server.sent['search'], 0)
+
+    def test_retry_after_accepts_http_dates(self):
+        from email.utils import formatdate
+        date = formatdate(self.server.now + 600, usegmt=True)
+        self.assertEqual(main.retry_after_seconds({'Retry-After': date}), 600)
+        self.assertEqual(main.retry_after_seconds({'Retry-After': 'invalid'}), 60)
+        self.assertEqual(main.retry_after_seconds({}), 60)
+
+    def test_account_limits_survive_a_restart(self):
+        self.scan()
+        main.update_ggg_limits('Search', {
+            'X-Rate-Limit-Rules': 'ip,account',
+            'X-Rate-Limit-Ip': '5:10:60',
+            'X-Rate-Limit-Ip-State': '1:10:0',
+            'X-Rate-Limit-Account': '2:120:300',
+            'X-Rate-Limit-Account-State': '1:120:0',
+        })
+        main._save_rate_state()
+        self.forget()
+        self.server.now += 20
+        with self.assertRaisesRegex(ValueError, 'ExileDeck pause'):
+            main.request(main.TRADE + 'search/poe2/L', {'query': 'account'})
+        self.assertEqual(self.server.sent['search'], 1)
+
+    def test_changed_ip_limits_survive_a_restart(self):
+        self.server.limits['search'] = [(2, 120, 300)]
+        self.scan()
+        self.forget()
+        self.server.now += 20
+        with self.assertRaisesRegex(ValueError, 'ExileDeck pause'):
+            main.request(main.TRADE + 'search/poe2/L', {'query': 'restart'})
+
+    def test_consecutive_searches_are_spaced_but_listings_are_not(self):
+        start = self.server.now
+        self.scan()
+        self.assertEqual(self.server.now, start)
+        self.scan()
+        self.assertGreaterEqual(self.server.now - start, 1)
+
+    def test_search_is_not_spent_while_listings_are_full(self):
+        main._rate_state_loaded = True
+        main.trade_hits[('Listings', 300)] = [[self.server.now, 1] for _ in range(49)]
+        with self.assertRaisesRegex(ValueError, 'ExileDeck pause'):
+            self.scan()
+        self.assertEqual(self.server.sent['search'], 0)

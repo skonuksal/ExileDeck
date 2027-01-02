@@ -84,7 +84,7 @@ const waystoneMarks=callable<[number,unknown[],string[],number|undefined,(Geomet
 const getLastError=callable<[],ErrorReport>("get_last_error");
 const copyLastError=callable<[],{ok?:boolean,copied?:boolean,text?:string,path?:string}>("copy_last_error");
 const setWaystoneOff=callable<[string[]],string[]>("set_waystone_off");
-const APP_VERSION="1.2.0";
+const APP_VERSION="1.3.1-beta.1";
 const dangerKey="ExileDeck.waystoneOff";
 
 // Waystone danger list. Defaults start from Exiled Exchange 2's map-check defaults; all on by default.

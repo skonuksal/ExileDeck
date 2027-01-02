@@ -424,6 +424,17 @@ class OverlayTests(_NoLiveItems):
             '[P4] Gain 5 Life per Enemy Hit with Attacks',
         ])
 
+    def test_listed_weapon_always_shows_attacks_per_second(self):
+        def prop(name, value):
+            return dict(name=name, values=[[value, 0]])
+        weapon = dict(baseType='Gemini Bow', properties=[
+            dict(name='[Bow]', values=[]), prop('[Quality]', '+20%'), prop('[Physical] Damage', '80-140'),
+            prop('[ElementalDamage|Elemental] Damage', '10-20'), prop('[Critical|Critical Hit] Chance', '5.00%'),
+            prop('Attacks per Second', '1.20')])
+        self.assertEqual(main.summarize_listed_item(weapon)['props'], [
+            'Quality: +20%', 'Physical Damage: 80-140', 'Elemental Damage: 10-20',
+            'Critical Hit Chance: 5.00%', 'Attacks per Second: 1.20'])
+
     def test_unload_fast_and_idle(self):
         import asyncio
         import sys
